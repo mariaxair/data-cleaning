@@ -28,13 +28,18 @@ CLI artifacts live under `data/training/metadata/` (GUI: `data/synthesis/metadat
 `summary.json`. Dry runs write only `plan.json`/`dry-run-summary.json`. Reruns reuse
 validated request caches and count each content-identical document once per registry field.
 
-Semantic chunking is optional: install `requirements-semantic.txt` only if needed, set
-`METADATA_EMBEDDING_MODEL` explicitly, then enable `METADATA_SEMANTIC_ENABLED=true`.
-Chonkie **1.7.0** is pinned and its wheel's public API was checked. On this Windows/Python 3.15
+Semantic and neural chunking are optional: install `requirements-semantic.txt` only if needed.
+Choose the strategy in the Synthesis → Chunking UI, or set `METADATA_CHUNKER=recursive|semantic|neural`.
+The optional requirements include `accelerate`, required by the current Transformers `device_map` loading path.
+Semantic mode uses an explicitly selected `METADATA_EMBEDDING_MODEL`; neural mode defaults to
+`METADATA_NEURAL_MODEL=mirth/chonky_modernbert_base_1`, `METADATA_NEURAL_DEVICE=cpu`, and
+`METADATA_NEURAL_MIN_CHARS=10`. In Chonkie 1.7.0, NeuralChunker currently supports only
+`mirth/chonky_distilbert_base_uncased_1`, `mirth/chonky_modernbert_base_1`, and
+`mirth/chonky_modernbert_large_1`; third-party model IDs are rejected. Chonkie **1.7.0** is pinned and its public constructors were checked. On this Windows/Python 3.15
 environment installation is currently blocked: `chonkie-core 0.10.2` has no compatible binary wheel,
 and its source build uses PyO3 0.27.2, which supports Python only through 3.14. Updating Chonkie alone
 does not resolve that native dependency. Keep the existing venv; the deterministic fallback works.
-The optional real `SemanticChunker` import/offset tests run when a compatible installation exists;
+The optional real Chonkie import/offset tests run when a compatible installation exists;
 they skip if Chonkie is absent and fail if an installed package cannot import. Offline fake adapters
 cover failure handling and exact reconstruction. No model weights are downloaded by tests.
 Real embeddings and Arabic/French boundary quality have **not** been benchmarked here.
@@ -43,6 +48,8 @@ Legal boundaries always take priority. Skip-window merging is rejected.
 
 See [the metadata engineering guide](docs/PIPELINE.md#metadata-discovery-shadow-stage) and
 [implementation status / remaining rollout work](docs/METADATA_DISCOVERY_PLAN.md#implementation-status).
+For a user-facing walkthrough of Chonkie inputs, chunk outputs, fallback validation, and evaluated
+neighbor referrals, see the [Chonkie chunking README](docs/CHONKIE_README.md).
 
 ### Chunk quality evaluation
 
@@ -59,6 +66,13 @@ and whether each chunk can stand alone. The report is written to
 are flagged. Increase the call budget to cover more chunks, or set it to `0` for integrity/size
 checks only. This is a triage signal, not ground truth; the source file must still be available at
 its saved provenance path for exact offset checks.
+
+When evaluation is run in the GUI, it also creates and exposes `chunks-referred.jsonl`. The judge
+may choose only the immediately previous or next chunk, and referrals are kept only for standalone
+scores ≤ 4 (score 5 receives no referral). Each derived row preserves its original `text` and offsets and adds only
+`referral_chunk_ids`; the raw `chunks.jsonl` is never modified. The referenced source text is not
+duplicated: question/answer agents resolve those IDs against neighboring rows in the same JSONL
+when the derived file is selected as input, while retaining the original chunk text in QA provenance.
 
 ## Automatic themes across all domains
 
@@ -189,9 +203,11 @@ TXT/JSON downloads. Operational settings can be changed directly in the GUI: no 
 environment commands or configuration-file edits are needed. Advanced controls stay collapsed.
 Edits override only the current session and are never written to `.env` or `config.py`.
 
-- **Metadata:** enable/disable **Use Chonkie semantic chunking**, then select an embedding preset
-  or type a custom model ID/local folder. Model choice is editable only while semantic chunking is
-  enabled. Disable **Dry run** to run it. Model API extraction has its own checkbox and model field.
+- **Metadata / Chunking:** select deterministic recursive, Chonkie SemanticChunker, or Chonkie
+  NeuralChunker. Semantic mode exposes its embedding and boundary parameters; neural mode exposes
+  model, device, and minimum chunk characters. Neural defaults to
+  `mirth/chonky_modernbert_base_1` on CPU. The first live run may download model weights. Disable
+  **Dry run** to run the selected chunker. Metadata API extraction has its own checkbox and model field.
 - **OCR:** page markers/template, languages (including custom hints), routing
   thresholds, DPI, concurrency, retries, benchmark options, force reprocessing, optional OCR connection
   test are available. **Cleaning** contains the independent format and semantic switches,

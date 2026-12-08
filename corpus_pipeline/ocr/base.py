@@ -65,6 +65,25 @@ class OCRAdapter(ABC):
         """Send a tiny in-memory image request to validate provider settings."""
         return self.ocr_page(probe_image(), self.config.languages)
 
+    def transcription_instruction(self, language: list[str], *, page: bool = False) -> str:
+        """Build a faithful transcription prompt, with structured output for OCR-only runs."""
+        langs = ", ".join(language) if language else "the language visible in the page"
+        subject = "this page" if page else "this document page"
+        instruction = (
+            f"Transcribe {subject} faithfully in {langs}. Preserve wording, numbers, dates, "
+            "reading order, and table relationships. Do not translate, summarize, or add commentary."
+        )
+        if getattr(self.config, "ocr_markdown", False):
+            instruction += (
+                " Return only well-structured Markdown: use headings for visible section titles, "
+                "lists for enumerations, and HTML tables with dir=\"rtl\" for Arabic tables "
+                "(preserving header rows and cell order). Do not include page-number markers; "
+                "the pipeline adds those. If the page is genuinely blank, return [BLANK_PAGE]."
+            )
+        else:
+            instruction += " Return only the transcription."
+        return instruction
+
     @staticmethod
     def _response_detail(response: requests.Response, secret: str = "") -> str:
         """Extract a short, secret-free provider error message."""

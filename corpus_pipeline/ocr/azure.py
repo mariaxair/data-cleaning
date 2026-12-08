@@ -24,16 +24,12 @@ class AzureAdapter(OCRAdapter):
             f"{base}/openai/deployments/{self.config.ocr_model}/chat/completions?"
             f"{urlencode({'api-version': '2024-10-21'})}"
         )
-        langs = ", ".join(language) if language else "the language visible in the page"
         payload = {
             "temperature": 0,
             "messages": [{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": (
-                        f"Transcribe this page faithfully in {langs}. Preserve wording, numbers, dates, "
-                        "and table order. Do not translate, summarize, or add commentary."
-                    )},
+                    {"type": "text", "text": self.transcription_instruction(language, page=True)},
                     {"type": "image_url", "image_url": {
                         "url": "data:image/png;base64," + base64.b64encode(image).decode("ascii")
                     }},

@@ -15,17 +15,13 @@ class AnthropicAdapter(OCRAdapter):
     def ocr_page(self, image: bytes, language: list[str]) -> OCRResult:
         key = self._api_key()
         base = self.config.ocr_base_url.strip().rstrip("/") or "https://api.anthropic.com"
-        langs = ", ".join(language) if language else "the language visible in the page"
         payload = {
             "model": self.config.ocr_model,
             "max_tokens": 4096,
             "messages": [{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": (
-                        f"Transcribe this page faithfully in {langs}. Preserve all wording, numbers, "
-                        "dates, and table order. Do not translate, summarize, or add commentary."
-                    )},
+                    {"type": "text", "text": self.transcription_instruction(language, page=True)},
                     {"type": "image", "source": {
                         "type": "base64", "media_type": "image/png",
                         "data": base64.b64encode(image).decode("ascii"),

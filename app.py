@@ -14,6 +14,7 @@ from config import DEFAULT_PROVIDER, LOG_LEVEL, PipelineConfig, provider_choices
 from corpus_pipeline.logging_utils import configure_logging
 from corpus_pipeline.ocr.registry import create_adapter
 from corpus_pipeline.processor import process_batch
+from corpus_pipeline.metadata.chunking import NEURAL_SUPPORTED_MODELS
 
 configure_logging(LOG_LEVEL)
 
@@ -159,29 +160,33 @@ def _setting_default(config: PipelineConfig, name: str, kind: str) -> Any:
     return str(value) if kind == "path" and value is not None else value
 
 
-def _setting_controls(stage: str, *, title: str = "Advanced pipeline settings") -> list[Any]:
+def _setting_controls(stage: str, *, title: str = "Advanced pipeline settings",
+                      visibility: dict[str, bool] | None = None) -> list[Any]:
     """Create an advanced-settings panel and return its controls in schema order."""
     controls = []
     with gr.Accordion(title, open=False):
         for name, kind, label in STAGE_SETTINGS[stage]:
             value = _setting_default(_DEFAULTS, name, kind)
+            visible = (visibility or {}).get(name, True)
             if kind == "bool":
-                control = gr.Checkbox(label=label, value=value)
+                control = gr.Checkbox(label=label, value=value, visible=visible)
             elif kind in {"int", "nonnegative_int"}:
-                control = gr.Number(label=label, value=value, precision=0, minimum=1 if kind == "int" else 0)
+                control = gr.Number(label=label, value=value, precision=0, minimum=1 if kind == "int" else 0,
+                                    visible=visible)
             elif kind in {"float", "float01"}:
-                control = gr.Number(label=label, value=value, minimum=0, maximum=1 if kind == "float01" else None)
+                control = gr.Number(label=label, value=value, minimum=0, maximum=1 if kind == "float01" else None,
+                                     visible=visible)
             elif kind.startswith(("choice:", "choice_int:")):
                 choices = kind.split(":", 1)[1].split("|")
                 if kind.startswith("choice_int:"):
                     choices = [int(item) for item in choices]
-                control = gr.Dropdown(choices=choices, value=value, label=label)
+                control = gr.Dropdown(choices=choices, value=value, label=label, visible=visible)
             elif kind == "languages":
                 control = gr.Dropdown(multiselect=True, allow_custom_value=True,
                     choices=[("Arabic", "ar"), ("French", "fr"), ("English", "en")],
-                    value=value, label=label)
+                    value=value, label=label, visible=visible)
             else:
-                control = gr.Textbox(label=label, value=value)
+                control = gr.Textbox(label=label, value=value, visible=visible)
             controls.append(control)
     return controls
 
@@ -381,6 +386,7 @@ def _run(
     rules_report: bool = False,
     *advanced_settings: Any,
     ocr_only: bool = False,
+    force_ocr: bool = False,
 ) -> tuple[Any, ...]:
     try:
         paths = _collect_paths(files, folder, {".pdf", ".txt", ".md", ".docx"})
@@ -405,7 +411,7 @@ def _run(
             create_adapter(config).test_connection()
         except Exception:
             return [], [], "", "", "OCR connection test failed; check the provider, key, URL and model.", []
-    options = {"apply_cleaning": False} if ocr_only else {}
+    options = {"apply_cleaning": False, "force_ocr": force_ocr} if ocr_only else {}
     summary = (process_batch(paths, config, force=True, progress=report, **options) if force else
                process_batch(paths, config, progress=report, **options))
     status_rows, page_rows, original, cleaned, outputs = [], [], [], [], []
@@ -463,6 +469,7 @@ def _run_stream(
     rules_report: bool = False,
     *advanced_settings: Any,
     ocr_only: bool = False,
+    force_ocr: bool = False,
 ) -> Iterator[tuple[Any, ...]]:
     """Stream live extraction events, then yield the final tables and outputs."""
     updates: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -477,7 +484,7 @@ def _run_stream(
                 files, folder, provider, key, base_url, model,
                 file_concurrency, page_concurrency, ocr_concurrency, notify,
                 force, test_connection, rules_report,
-                *advanced_settings, ocr_only=ocr_only)
+                *advanced_settings, ocr_only=ocr_only, force_ocr=force_ocr)
             outcome["result"] = result
             updates.put(("result", result))
         except BaseException as exc:  # Keep the generator alive to report the failure.
@@ -703,8 +710,18 @@ def _run_metadata(files: Any, folder: str, dry_run: bool, use_model: bool,
         config.metadata_model = (metadata_model or "").strip()
         config.metadata_llm_enabled = bool(use_model)
         config.metadata_max_calls = int(max_calls)
-        if semantic_enabled is not None:
+        if isinstance(semantic_enabled, str):
+            config.metadata_chunker = semantic_enabled
+            config.metadata_semantic_enabled = config.metadata_chunker == "semantic"
+            if len(advanced_settings) < 3:
+                raise ValueError("Chunker-specific settings are incomplete.")
+            config.metadata_neural_model = str(advanced_settings[0] or "").strip()
+            config.metadata_neural_device = str(advanced_settings[1] or "").strip()
+            config.metadata_neural_min_chars = int(advanced_settings[2])
+            advanced_settings = advanced_settings[3:]
+        elif semantic_enabled is not None:
             config.metadata_semantic_enabled = bool(semantic_enabled)
+            config.metadata_chunker = "semantic" if semantic_enabled else "recursive"
         if embedding_model is not None or semantic_enabled is not None:
             config.metadata_embedding_model = (embedding_model or "").strip()
         config.metadata_skip_window = 0  # Fixed source-order invariant, not an editable toggle.
@@ -724,14 +741,14 @@ def _run_metadata(files: Any, folder: str, dry_run: bool, use_model: bool,
                     row.get("observation", {}).get("status", row.get("status")),
                     row.get("observation", {}).get("reason", row.get("reason", ""))] for row in queue]
         chunkers = result.get("chunkers", {})
-        semantic_chunks = chunkers.get("chonkie_semantic_1.7.0", 0)
+        chonkie_chunks = sum(count for name, count in chunkers.items() if name.startswith("chonkie_"))
         fallback_chunks = sum(count for name, count in chunkers.items()
-                              if name != "chonkie_semantic_1.7.0")
+                              if not name.startswith("chonkie_"))
         if dry_run:
-            status = "Dry run: no provider calls or embeddings initialized. Semantic chunker is not run."
+            status = "Dry run: no provider calls or chunking models initialized; boundaries are provisional."
         else:
             status = (f"Metadata: {result['processed']} documents; {result['model_calls']} model calls; "
-                      f"{result['review_cases']} review cases. Chonkie: {semantic_chunks} documents; "
+                      f"{result['review_cases']} review cases. Chonkie: {chonkie_chunks} documents; "
                       f"other chunkers: {fallback_chunks}. Shadow mode: training text is unaffected.")
         names = (("plan.json", "dry-run-summary.json") if dry_run else (
             "documents.jsonl", "observations.jsonl", "field-registry.json", "registry-history.jsonl",
@@ -794,12 +811,20 @@ def _run_llm_quality_evaluation(target: str, input_path: str, stage_output: str,
         kwargs = {"config": config, "judge_model": model, "max_calls": int(max_calls)}
         if target == "chunks":
             result = evaluator(source, output, **kwargs)
+            referred_output = output.parent / "chunks-referred.jsonl"
+            referral_summary = benchmark.build_referred_chunks(source, result, referred_output)
+            result["referred_chunks"] = referral_summary
         else:
             result = evaluator(source, output, **kwargs)
         status = (f"Evaluation complete: {result.get('judged_records', result.get('judged_chunks', 0))} judged, "
                   f"{result.get('flagged_records', result.get('flagged_chunks', 0))} flagged, "
                   f"{result.get('judge_calls', 0)} judge calls. LLM scores are triage signals.")
-        return result, status, [str(output)]
+        artifacts = [str(output)]
+        if target == "chunks":
+            artifacts.append(str(referred_output))
+            status += (f" Derived chunks with referrals: {referral_summary['chunks_with_referrals']}; "
+                       "source chunks JSONL remains unchanged.")
+        return result, status, artifacts
     except STAGE_ERRORS as exc:
         return None, f"{target.title()} quality evaluation failed: {exc}", []
 
@@ -859,8 +884,9 @@ def _load_benchmarks(
 
 
 def _run_ocr_stream(files, folder, provider, key, base_url, model, file_workers, page_workers,
-                    ocr_workers, force, preflight, root, *settings):
+                    ocr_workers, force, preflight, root, force_ocr, *settings):
     """Use the existing streaming worker while exporting raw extraction only."""
+    force_ocr = bool(force_ocr)
     config = PipelineConfig()
     count = len(STAGE_SETTINGS["ocr"])
     try:
@@ -874,7 +900,8 @@ def _run_ocr_stream(files, folder, provider, key, base_url, model, file_workers,
     legacy = tuple(_setting_default(config, name, kind) for name, kind, _ in
                    STAGE_SETTINGS["extract"] + STAGE_SETTINGS["benchmarks"])
     for update in _run_stream(files, folder, provider, key, base_url, model, file_workers, page_workers,
-                              ocr_workers, force, preflight, False, *legacy, ocr_only=True):
+                              ocr_workers, force, preflight, False, *legacy, ocr_only=True,
+                              force_ocr=force_ocr):
         yield (*update[:3], *update[4:])
 
 
@@ -1010,8 +1037,11 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                     with gr.Row():
                         extract_force = gr.Checkbox(label="Force reprocess files", value=False)
                         extract_preflight = gr.Checkbox(label="Test OCR connection before running", value=False)
+                        extract_force_ocr = gr.Checkbox(
+                            label="OCR only (ignore digital PDF text)", value=False,
+                            info="Run OCR on every PDF page and save as Markdown with original page markers.")
                     extract_advanced = _setting_controls("ocr")
-                    run_button = gr.Button("Run OCR", variant="primary")
+                    run_button = gr.Button("Run extraction", variant="primary")
                     overall_status = gr.Textbox(label="Progress and summary", interactive=False)
                     live_log = gr.Textbox(
                         label="Live activity", lines=16, max_lines=24,
@@ -1088,21 +1118,58 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                         meta_uploads = gr.File(label="Cleaned TXT/MD", file_count="multiple", type="filepath",
                                                file_types=[".txt", ".md"])
                         meta_folder = gr.Textbox(label="Or folder of cleaned files", value="data/cleaning")
-                        meta_semantic = gr.Checkbox(label="Use Chonkie semantic chunking", value=_DEFAULTS.metadata_semantic_enabled,
-                                                    info="Requires optional semantic dependencies and an embedding model.")
+                        meta_chunker = gr.Dropdown(
+                            choices=[("Deterministic recursive", "recursive"),
+                                     ("Chonkie SemanticChunker", "semantic"),
+                                     ("Chonkie NeuralChunker", "neural")],
+                            value=_DEFAULTS.metadata_chunker, label="Chunker",
+                            info="Select the chunking strategy; deterministic fallback remains available.")
                         meta_embedding_model = gr.Dropdown(
                             choices=list(dict.fromkeys(["minishlab/potion-base-8M", "minishlab/potion-multilingual-128M"] +
                                                         ([_DEFAULTS.metadata_embedding_model] if _DEFAULTS.metadata_embedding_model else []))),
                             value=_DEFAULTS.metadata_embedding_model or None, label="Embedding model",
-                            allow_custom_value=True, interactive=_DEFAULTS.metadata_semantic_enabled,
+                            allow_custom_value=True, visible=_DEFAULTS.metadata_chunker == "semantic",
                             info="Choose a preset or enter a Model2Vec/Hugging Face ID or local path.")
-                        meta_semantic.change(lambda enabled: gr.update(interactive=bool(enabled)),
-                                             inputs=[meta_semantic], outputs=[meta_embedding_model])
+                        meta_neural_model = gr.Dropdown(
+                            label="Neural model (supported by Chonkie 1.7.0)",
+                            choices=list(NEURAL_SUPPORTED_MODELS),
+                            value=(_DEFAULTS.metadata_neural_model if _DEFAULTS.metadata_neural_model in NEURAL_SUPPORTED_MODELS
+                                   else NEURAL_SUPPORTED_MODELS[1]),
+                            info="Chonkie 1.7.0 accepts only these three model IDs.",
+                            visible=_DEFAULTS.metadata_chunker == "neural")
+                        meta_neural_device = gr.Textbox(
+                            label="Neural device_map", value=_DEFAULTS.metadata_neural_device,
+                            info="For example: cpu, cuda, or cuda:0.",
+                            visible=_DEFAULTS.metadata_chunker == "neural")
+                        meta_neural_min_chars = gr.Number(
+                            label="Neural minimum characters per chunk", value=_DEFAULTS.metadata_neural_min_chars,
+                            precision=0, minimum=1, visible=_DEFAULTS.metadata_chunker == "neural")
                     with gr.Column():
                         meta_dry_run = gr.Checkbox(label="Dry run (no provider/embedding calls)", value=True)
-                        meta_chunking_controls = _setting_controls("metadata_chunking", title="Chunking parameters")
+                        meta_chunking_controls = _setting_controls(
+                            "metadata_chunking", title="Chunking parameters",
+                            visibility={
+                                "metadata_semantic_threshold": _DEFAULTS.metadata_chunker == "semantic",
+                                "metadata_similarity_window": _DEFAULTS.metadata_chunker == "semantic",
+                                "metadata_delimiters": _DEFAULTS.metadata_chunker == "semantic",
+                                "metadata_include_delim": _DEFAULTS.metadata_chunker == "semantic",
+                                "metadata_chunk_tokens": _DEFAULTS.metadata_chunker != "neural",
+                            })
                         gr.Markdown("Chunk order is preserved; noncontiguous merging stays disabled.")
                         chunk_run = gr.Button("1. Create / refresh chunks", variant="primary")
+                    token_limit_control = meta_chunking_controls[1]
+                    semantic_only_controls = [meta_chunking_controls[i] for i in (0, 3, 4, 5)]
+
+                    def _chunker_visibility(selected):
+                        semantic = selected == "semantic"
+                        neural = selected == "neural"
+                        return [gr.update(visible=semantic), *[gr.update(visible=semantic) for _ in semantic_only_controls],
+                                gr.update(visible=selected != "neural"),
+                                gr.update(visible=neural), gr.update(visible=neural), gr.update(visible=neural)]
+
+                    meta_chunker.change(_chunker_visibility, inputs=[meta_chunker],
+                                        outputs=[meta_embedding_model, *semantic_only_controls, token_limit_control,
+                                                 meta_neural_model, meta_neural_device, meta_neural_min_chars])
                 chunk_eval_path = gr.Textbox(label="Chunks JSONL to evaluate",
                                              value="data/synthesis/chunking/chunks.jsonl")
                 with gr.Row():
@@ -1111,6 +1178,7 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                     chunk_evaluate = gr.Button("Evaluate chunk quality")
                 chunk_eval_status = gr.Textbox(label="Chunk evaluation status", interactive=False)
                 chunk_eval_summary = gr.JSON(label="Chunk quality report")
+                chunk_eval_downloads = gr.File(label="Evaluation report and derived referred chunks", file_count="multiple")
                 chunk_status = gr.Textbox(label="Chunking status", interactive=False)
                 chunk_summary = gr.JSON(label="Chunking plan / summary")
                 chunk_downloads = gr.File(label="Chunking artifacts", file_count="multiple")
@@ -1149,7 +1217,7 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                     meta_eval_summary = gr.JSON(label="Annotation comparison results")
 
             with gr.Accordion("3–4. Question and answer generation", open=True):
-                gr.Markdown("The agents consume saved chunks. Answers reuse validated question checkpoints and include a public explanation.")
+                gr.Markdown("The agents consume saved chunks. After chunk evaluation, you can select the returned `chunks-referred.jsonl`; it keeps source text unchanged and adds judge-selected neighboring context. The raw `chunks.jsonl` remains available.")
                 with gr.Row():
                     with gr.Column(scale=1):
                         synth_uploads = gr.File(label="Upload saved chunks JSONL", file_count="multiple", type="filepath",
@@ -1260,8 +1328,8 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
     test_button.click(_test_connection, inputs=[provider, api_key, base_url, model],
                       outputs=[connection_status])
     run_button.click(_run_ocr_stream, inputs=[uploads, folder, provider, api_key, base_url, model,
-                                          file_workers, page_workers, ocr_workers,
-                                          extract_force, extract_preflight, stage_output,
+                                           file_workers, page_workers, ocr_workers,
+                                           extract_force, extract_preflight, stage_output, extract_force_ocr,
                                           *extract_advanced, *benchmark_controls],
                      outputs=[file_table, page_table, original_preview,
                               overall_status, downloads, live_log])
@@ -1299,19 +1367,21 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
     chunk_run.click(
         _run_synthesis_chunking,
         inputs=[meta_uploads, meta_folder, meta_dry_run, meta_max_calls, stage_output,
-                gen_provider, gen_api_key, gen_base_url, meta_model, meta_semantic,
-                meta_embedding_model, *meta_advanced, *generation_controls],
+                gen_provider, gen_api_key, gen_base_url, meta_model, meta_chunker,
+                meta_embedding_model, meta_neural_model, meta_neural_device, meta_neural_min_chars,
+                *meta_advanced, *generation_controls],
         outputs=[meta_summary, meta_status, meta_fields, meta_queue, meta_downloads])
     chunk_evaluate.click(
         lambda path, root, provider, key, base_url, model, budget:
-            _run_llm_quality_evaluation("chunks", path, root, provider, key, base_url, model, budget)[:2],
+            _run_llm_quality_evaluation("chunks", path, root, provider, key, base_url, model, budget),
         inputs=[chunk_eval_path, stage_output, gen_provider, gen_api_key, gen_base_url, gen_model, chunk_judge_budget],
-        outputs=[chunk_eval_summary, chunk_eval_status])
+        outputs=[chunk_eval_summary, chunk_eval_status, chunk_eval_downloads])
     meta_run.click(
         _run_synthesis_metadata,
         inputs=[meta_uploads, meta_folder, meta_dry_run, meta_live, meta_max_calls, stage_output,
-                gen_provider, gen_api_key, gen_base_url, meta_model, meta_semantic,
-                meta_embedding_model, *meta_advanced, *generation_controls],
+                gen_provider, gen_api_key, gen_base_url, meta_model, meta_chunker,
+                meta_embedding_model, meta_neural_model, meta_neural_device, meta_neural_min_chars,
+                *meta_advanced, *generation_controls],
         outputs=[meta_summary, meta_status, meta_fields, meta_queue, meta_downloads])
     meta_evaluate.click(
         lambda reference, root, *values: _run_metadata_evaluation(reference, str(_stage_output_path(root) / "synthesis"), *values),

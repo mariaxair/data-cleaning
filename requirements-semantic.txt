@@ -1,4 +1,5 @@
-# Optional metadata semantic chunking only. No runtime auto-installation.
+# Optional Chonkie semantic or neural metadata chunking. No runtime auto-installation.
 # v1.7.0 public API checked; native dependencies must support the active Python.
 -r requirements.txt
-chonkie[semantic]==1.7.0
+chonkie[semantic,neural]==1.7.0
+accelerate>=0.26,<2

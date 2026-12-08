@@ -218,6 +218,26 @@ def test_saved_chunks_question_then_answer_resume_and_joradp_schema(tmp_path):
     assert qa["question"] == answer["instruction"] and qa["answer"] == answer["output"]
 
 
+def test_saved_referred_chunk_uses_context_but_preserves_original_source(tmp_path):
+    from corpus_pipeline.synthesis.runner import synthesize_chunks
+    from corpus_pipeline.artifacts import read_jsonl
+
+    base = saved_chunk()
+    neighbor = {"text": "The missing definition is in this neighbor.", "uuid": "neighbor-id",
+                "provenance": {"document_id": "doc", "unit_id": "neighbor-id", "char_start": len(SOURCE),
+                               "char_end": len(SOURCE) + 45}}
+    base["provenance"].update(document_id="doc", char_end=len(SOURCE))
+    chunk = {**base, "referral_chunk_ids": ["neighbor-id"]}
+    config = PipelineConfig(stage_output_dir=tmp_path)
+    fake = FakeGeneration()
+    assert synthesize_chunks([chunk, neighbor], config, adapter=fake, max_samples=1)["generated"] == 1
+    assert "The missing definition is in this neighbor." in fake.calls[0][1]
+    qa = read_jsonl(tmp_path / "synthesis/qa.jsonl")[0]
+    assert qa["source_text"] == SOURCE
+    assert qa["referral_chunk_ids"] == ["neighbor-id"]
+    assert "The missing definition is in this neighbor." not in qa["source_text"]
+
+
 def test_saved_chunks_exclude_partial_sources_and_apply_cap(tmp_path):
     from corpus_pipeline.synthesis.runner import synthesize_chunks
     fake = FakeGeneration()

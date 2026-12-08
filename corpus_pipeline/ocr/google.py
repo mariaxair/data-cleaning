@@ -16,14 +16,10 @@ class GoogleAdapter(OCRAdapter):
     def ocr_page(self, image: bytes, language: list[str]) -> OCRResult:
         key = self._api_key()
         base = self.config.ocr_base_url.strip().rstrip("/") or "https://generativelanguage.googleapis.com/v1beta"
-        langs = ", ".join(language) if language else "the language visible in the page"
         url = f"{base}/models/{quote(self.config.ocr_model, safe='')}:generateContent?key={quote(key, safe='')}"
         payload = {
             "contents": [{"parts": [
-                {"text": (
-                    f"Transcribe this page faithfully in {langs}. Preserve wording, numbers, dates, "
-                    "and table order. Do not translate, summarize, or add commentary."
-                )},
+                {"text": self.transcription_instruction(language, page=True)},
                 {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(image).decode("ascii")}},
             ]}],
             "generationConfig": {"temperature": 0},

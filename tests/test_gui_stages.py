@@ -197,6 +197,32 @@ def test_metadata_gui_passes_chonkie_settings_to_the_run(tmp_path: Path, monkeyp
     assert "Chonkie: 1 documents" in result[1]
 
 
+def test_metadata_gui_passes_neural_selection_and_parameters(tmp_path: Path, monkeypatch) -> None:
+    import corpus_pipeline.metadata.runner as runner
+    from app import _run_metadata
+
+    source = _cleaned_source(tmp_path / "source.txt")
+    captured = {}
+
+    def fake_discover(paths, config, *, dry_run=False):
+        captured.update(chunker=config.metadata_chunker, model=config.metadata_neural_model,
+                        device=config.metadata_neural_device, min_chars=config.metadata_neural_min_chars,
+                        semantic_enabled=config.metadata_semantic_enabled)
+        return {"processed": 1, "model_calls": 0, "review_cases": 0,
+                "chunkers": {"chonkie_neural_1.7.0": 1}}
+
+    monkeypatch.setattr(runner, "discover_metadata", fake_discover)
+    monkeypatch.setattr("corpus_pipeline.settings.load_json", lambda _: {"fields": []})
+    result = _run_metadata(
+        [str(source)], "", False, False, 5, str(tmp_path / "training"),
+        "heiyu", "", "", "", "neural", "",
+        "custom/neural-model", "cuda:0", 24, *_settings("metadata"))
+
+    assert result[0] is not None
+    assert captured == {"chunker": "neural", "model": "custom/neural-model", "device": "cuda:0",
+                        "min_chars": 24, "semantic_enabled": False}
+
+
 def test_benchmark_tab_reads_history_from_extraction(tmp_path: Path) -> None:
     source = tmp_path / "sample.txt"
     source.write_text("hello world", encoding="utf-8")
@@ -251,6 +277,7 @@ def test_every_runtime_setting_is_available_or_has_a_nonredundant_equivalent():
         "manual_overrides_path", "synthesis_max_samples", "synthesis_screening_mode",
         "topic_max_calls", "stage_output_dir", "metadata_model", "metadata_llm_enabled",
         "metadata_max_calls", "metadata_semantic_enabled", "metadata_embedding_model", "review_llm_enabled",
+        "metadata_chunker", "metadata_neural_model", "metadata_neural_device", "metadata_neural_min_chars",
     }
     # Stage buttons replace CLI auto-selection flags; skip-window is fixed by the source contract.
     equivalents = {"synthesis_enabled", "metadata_enabled", "review_enabled", "corpus_processing_enabled",
@@ -428,7 +455,15 @@ def test_gradio_events_share_controls_and_do_not_duplicate_session_fields():
     metadata = callbacks["_run_synthesis_metadata"].inputs
     embedding = next(c for c in metadata if c.label == "Embedding model")
     assert embedding.allow_custom_value
-    assert isinstance(next(c for c in metadata if c.label == "Use Chonkie semantic chunking"), gr.Checkbox)
+    chunker = next(c for c in metadata if c.label == "Chunker")
+    assert isinstance(chunker, gr.Dropdown)
+    assert {"recursive", "semantic", "neural"} <= {value for _, value in chunker.choices}
+    assert next(c for c in metadata if c.label == "Neural model (supported by Chonkie 1.7.0)").value == "mirth/chonky_modernbert_base_1"
+    assert next(c for c in metadata if c.label == "Neural device_map").value == "cpu"
+    assert next(c for c in metadata if c.label == "Neural minimum characters per chunk").value == 10
+    chunker_callback = next(fn for fn in demo.fns.values()
+                            if getattr(fn.fn, "__name__", "") == "_chunker_visibility")
+    assert len(chunker_callback.outputs) == 9
     assert not any("Evaluation minimum" in (c.label or "") for c in metadata)
 
 
@@ -459,6 +494,41 @@ def test_quality_evaluation_gui_callbacks_use_separate_reports(tmp_path, monkeyp
             "Evaluate question / answer quality", "Evaluate review quality"} <= button_labels
 
 
+def test_chunk_evaluation_gui_emits_derived_referrals_without_replacing_raw(tmp_path, monkeypatch):
+    from app import _run_llm_quality_evaluation
+    from corpus_pipeline import benchmark
+    from corpus_pipeline.artifacts import read_jsonl, write_jsonl
+
+    source = tmp_path / "chunks.jsonl"
+    rows = [
+        {"text": "First chunk.", "uuid": "first", "provenance": {
+            "document_id": "doc", "unit_id": "first", "char_start": 0, "char_end": 12}},
+        {"text": "Second chunk.", "uuid": "second", "provenance": {
+            "document_id": "doc", "unit_id": "second", "char_start": 12, "char_end": 25}},
+    ]
+    write_jsonl(source, rows)
+    raw_before = source.read_bytes()
+
+    def fake_evaluator(input_path, output_path, **kwargs):
+        report = {"judge_calls": 2, "judged_chunks": 2, "flagged_chunks": 1, "results": [
+            {"document_id": "doc", "chunk_id": "first", "judge": {"standalone": 2,
+             "referral_chunk_ids": ["second"]}},
+            {"document_id": "doc", "chunk_id": "second", "judge": {"standalone": 5,
+             "referral_chunk_ids": []}},
+        ]}
+        return report
+
+    monkeypatch.setattr(benchmark, "evaluate_chunk_quality", fake_evaluator)
+    report, status, artifacts = _run_llm_quality_evaluation(
+        "chunks", str(source), str(tmp_path / "out"), "openai", "", "", "judge-model", 2)
+    referred_path = tmp_path / "out/synthesis/chunking/chunks-referred.jsonl"
+    assert report["referred_chunks"]["chunks_with_referrals"] == 1
+    assert artifacts == [str(tmp_path / "out/synthesis/chunking/evaluation.json"), str(referred_path)]
+    assert "source chunks JSONL remains unchanged" in status
+    assert source.read_bytes() == raw_before
+    assert read_jsonl(referred_path)[0]["referral_chunk_ids"] == ["second"]
+
+
 def test_metadata_gui_cleared_embedding_does_not_reuse_env(tmp_path, monkeypatch):
     import corpus_pipeline.metadata.runner as runner
     source = _cleaned_source(tmp_path / "source.txt")
@@ -487,7 +557,8 @@ def test_ocr_and_cleaning_gui_are_separate_and_resume(tmp_path):
     root = tmp_path / "data"
     ocr_settings = _settings("ocr", cache_db=str(root / "pipeline.sqlite3"), benchmark_enabled=False)
     final = list(_run_ocr_stream([str(source)], "", "openai", "", "", "fake", 1, 1, 1,
-                                 False, False, str(root), *(ocr_settings + _settings("benchmarks"))))[-1]
+                                 False, False, str(root), False,
+                                 *(ocr_settings + _settings("benchmarks"))))[-1]
     raw = next((root / "ocr").glob("*.txt"))
     assert "word word<br>next" in raw.read_text(encoding="utf-8")
     assert len(final) == 6 and "1 processed" in final[3]
@@ -500,6 +571,25 @@ def test_ocr_and_cleaning_gui_are_separate_and_resume(tmp_path):
     assert not (root / "synthesis").exists()
     resumed = _run_cleaning(None, str(root / "ocr"), str(root), True, False, *_settings("cleaning"))
     assert resumed[0]["files_skipped"] == 1
+
+
+def test_ocr_gui_force_ocr_checkbox_reaches_pipeline(tmp_path, monkeypatch):
+    from app import _run_ocr_stream
+    source = tmp_path / "scan.pdf"
+    source.write_bytes(b"pdf")
+    captured = {}
+
+    def fake_batch(paths, config, **kwargs):
+        captured.update(kwargs)
+        return {"results": [], "files_processed": 0, "files_skipped": 0, "files_failed": 0,
+                "pages_routed_to_ocr": 0, "total_characters": 0, "provider": "openai"}
+
+    monkeypatch.setattr("app.process_batch", fake_batch)
+    settings = _settings("ocr", benchmark_enabled=False) + _settings("benchmarks")
+    updates = list(_run_ocr_stream([str(source)], "", "openai", "", "", "fake", 1, 1, 1,
+                                   False, False, str(tmp_path), True, *settings))
+    assert captured["apply_cleaning"] is False and captured["force_ocr"] is True
+    assert "0 processed" in updates[-1][3]
 
 
 def test_metadata_gui_exports_exact_chunks_under_synthesis(tmp_path):

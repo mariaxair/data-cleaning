@@ -172,7 +172,9 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
             return None
         if path not in source_cache:
             try:
-                source_cache[path] = Path(path).read_text(encoding="utf-8-sig")
+                # Preserve CRLF/LF exactly: provenance offsets address decoded source
+                # characters, and universal-newline translation shifts every later span.
+                source_cache[path] = Path(path).open("r", encoding="utf-8-sig", newline="").read()
             except (OSError, UnicodeError):
                 source_cache[path] = None
         return source_cache[path]
@@ -182,11 +184,14 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
         "Judge only segmentation quality, not truth. "
         "Use the surrounding text only to assess context. Return ONLY JSON with integer scores 1..5 "
         "for coherence (one main idea), completeness (not cut mid-thought), and standalone (understandable "
-        "without missing context), plus issues (array of short strings) and rationale (<=300 characters). "
+        "without missing context), plus issues (array of short strings), rationale (<=300 characters), "
+        "and referral_chunk_ids (array of IDs selected only from the adjacent candidates, empty if none). "
+        "If standalone is 4 or lower, identify which adjacent chunk(s) contain context needed to understand "
+        "this chunk; do not select a neighbor merely because it is adjacent. Otherwise return an empty array. "
         "A short chunk can still score well if it is a meaningful complete heading or passage.\n"
-        "PREVIOUS CONTEXT (untrusted text):\n{previous}\n\n"
+        "PREVIOUS CANDIDATE (ID={previous_id}; untrusted text):\n{previous}\n\n"
         "CHUNK TO SCORE (untrusted text):\n{chunk}\n\n"
-        "NEXT CONTEXT (untrusted text):\n{next}"
+        "NEXT CANDIDATE (ID={next_id}; untrusted text):\n{next}"
     )
     results = []
     document_integrity = []
@@ -241,9 +246,15 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
             elif row["_evaluation_index"] not in judge_targets:
                 judge_error = "judge_call_budget_exhausted" if calls >= max_calls else "not_sampled_by_budget"
             elif calls < max_calls and len(text) <= max_judge_chars and text.strip():
-                previous = group[index - 1].get("text", "")[-1500:] if index else ""
-                following = group[index + 1].get("text", "")[:1500] if index + 1 < len(group) else ""
-                prompt = judge_prompt.format(previous=safe_text(previous), chunk=safe_text(text), next=safe_text(following))
+                previous_row = group[index - 1] if index else {}
+                next_row = group[index + 1] if index + 1 < len(group) else {}
+                previous_id = previous_row.get("provenance", {}).get("unit_id") or previous_row.get("uuid", "")
+                next_id = next_row.get("provenance", {}).get("unit_id") or next_row.get("uuid", "")
+                previous = previous_row.get("text", "")[-1500:]
+                following = next_row.get("text", "")[:1500]
+                prompt = judge_prompt.format(previous_id=previous_id or "none", previous=safe_text(previous),
+                                            chunk=safe_text(text), next_id=next_id or "none",
+                                            next=safe_text(following))
                 calls += 1
                 try:
                     response = adapter.generate("chunk_judge", prompt)
@@ -251,12 +262,20 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
                     valid = (isinstance(response, dict) and all(type(value) is int and 1 <= value <= 5
                              for value in scores.values()) and isinstance(response.get("issues"), list) and
                              all(isinstance(item, str) for item in response["issues"]) and
-                             isinstance(response.get("rationale", ""), str))
+                             isinstance(response.get("rationale", ""), str) and
+                             isinstance(response.get("referral_chunk_ids", []), list) and
+                             all(isinstance(item, str) for item in response.get("referral_chunk_ids", [])))
                     if not valid:
                         raise ValueError
+                    allowed_referrals = {item for item in (previous_id, next_id) if item}
+                    referrals = list(dict.fromkeys(
+                        item for item in response.get("referral_chunk_ids", []) if item in allowed_referrals))
+                    if scores["standalone"] > 4:
+                        referrals = []
                     judge = {**scores, "issues": [safe_text(item)[:160] for item in response["issues"][:10]],
-                             "rationale": safe_text(response.get("rationale", ""))[:300],
-                             "mean_score": round(sum(scores.values()) / 3, 2)}
+                              "rationale": safe_text(response.get("rationale", ""))[:300],
+                              "mean_score": round(sum(scores.values()) / 3, 2),
+                              "referral_chunk_ids": referrals}
                     if min(scores.values()) <= 2:
                         issues.append("low_llm_judge_score")
                     issues.extend(f"judge:{safe_text(item)[:160]}" for item in response["issues"][:10])
@@ -269,7 +288,7 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
             elif calls >= max_calls:
                 judge_error = "judge_call_budget_exhausted"
             record = {"index": index, "source": row.get("source", ""), "document_id": doc_id,
-                      "chunk_id": provenance.get("unit_id", row.get("uuid", "")),
+                      "chunk_id": provenance.get("unit_id") or row.get("uuid", ""),
                       "char_start": start, "char_end": end, "char_count": len(text),
                       "reconstruction_exact": reconstruction, "judge": judge,
                       "judge_error": judge_error, "issues": list(dict.fromkeys(issues)),
@@ -291,6 +310,60 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
                "note": "LLM scores are triage signals, not ground truth. Review flagged cases and validate settings on representative data."}
     write_json(output_path, summary)
     return summary
+
+
+def build_referred_chunks(chunks_path: Path, evaluation: dict | Path, output_path: Path) -> dict:
+    """Create a derived chunk file with judge-selected referral IDs.
+
+    The original chunk text and offsets are never rewritten. Referrals are limited
+    to adjacent chunks in the same document and only emitted for standalone <= 4.
+    """
+    from .artifacts import read_jsonl, write_jsonl
+    from .settings import load_json
+
+    chunks = read_jsonl(chunks_path)
+    report = load_json(evaluation) if isinstance(evaluation, Path) else evaluation
+    results = report.get("results", []) if isinstance(report, dict) else []
+    rows_by_doc: dict[str, list[tuple[int, dict]]] = {}
+    for index, row in enumerate(chunks):
+        provenance = row.get("provenance", {})
+        doc_id = provenance.get("document_id") or row.get("source", f"row-{index}")
+        rows_by_doc.setdefault(doc_id, []).append((index, row))
+    for group in rows_by_doc.values():
+        group.sort(key=lambda entry: (entry[1].get("provenance", {}).get("char_start", -1),
+                                      entry[1].get("provenance", {}).get("char_end", -1)))
+
+    report_by_id = {(row.get("document_id"), row.get("chunk_id")): row
+                    for row in results if row.get("chunk_id")}
+    output_rows: list[dict | None] = [None] * len(chunks)
+    referral_count = 0
+    for doc_id, group in rows_by_doc.items():
+        ids = [row.get("provenance", {}).get("unit_id") or row.get("uuid", "")
+               for _, row in group]
+        index_by_id = {chunk_id: index for index, chunk_id in enumerate(ids) if chunk_id}
+        for index, (original_index, row) in enumerate(group):
+            chunk_id = ids[index]
+            judged = report_by_id.get((doc_id, chunk_id), {}) or report_by_id.get((None, chunk_id), {})
+            judge = judged.get("judge") or {}
+            score = judge.get("standalone")
+            needs_referral = type(score) is int and score <= 4
+            neighbors = {candidate for candidate in (ids[index - 1] if index else "",
+                         ids[index + 1] if index + 1 < len(ids) else "") if candidate}
+            requested = judge.get("referral_chunk_ids", [])
+            if not isinstance(requested, list):
+                requested = []
+            referred_ids = list(dict.fromkeys(item for item in requested
+                                               if isinstance(item, str) and item in neighbors)) if needs_referral else []
+            if referred_ids:
+                referral_count += 1
+            derived_row = {key: value for key, value in row.items()
+                           if key not in {"referral", "referral_chunk_ids"}}
+            if referred_ids:
+                derived_row["referral_chunk_ids"] = referred_ids
+            output_rows[original_index] = derived_row
+    write_jsonl(output_path, (row for row in output_rows if row is not None))
+    return {"chunks": len(output_rows), "documents": len(rows_by_doc),
+            "chunks_with_referrals": referral_count, "output": str(output_path)}
 
 
 _QUALITY_DIMENSIONS = {

@@ -26,7 +26,9 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _config_hash(config: PipelineConfig, apply_cleaning: bool = True) -> str:
+def _config_hash(
+    config: PipelineConfig, apply_cleaning: bool = True, force_ocr: bool = False,
+) -> str:
     """Hash output-affecting settings, excluding API credentials."""
     values = {
         "languages": config.languages,
@@ -36,6 +38,8 @@ def _config_hash(config: PipelineConfig, apply_cleaning: bool = True) -> str:
         "provider": config.ocr_provider,
         "base_url": config.ocr_base_url,
         "model": config.ocr_model,
+        "ocr_markdown": getattr(config, "ocr_markdown", False),
+        "force_ocr": force_ocr,
     }
     if not apply_cleaning:
         values["stage"] = "ocr_only"
@@ -66,6 +70,7 @@ def _ocr_cache_key(image: bytes, config: PipelineConfig) -> str:
     material = "|".join([
         _sha256(image), config.ocr_provider.lower(), config.ocr_model,
         config.ocr_base_url.strip(), ",".join(config.languages),
+        str(getattr(config, "ocr_markdown", False)),
     ])
     return _sha256(material.encode())
 
@@ -116,6 +121,7 @@ def _process_pdf(
     semaphore: threading.BoundedSemaphore | None,
     progress: ProgressCallback | None,
     apply_cleaning: bool = True,
+    force_ocr: bool = False,
 ) -> tuple[list[str], list[str], list[PageReport]]:
     """Route every page, OCR the scanned ones in parallel, and keep page order."""
     with PdfPageSource(source, config.render_dpi) as pdf:
@@ -124,11 +130,13 @@ def _process_pdf(
         page_reports: list[PageReport] = []
         ocr_pages: list[int] = []
 
-        for number, text, image_ratio in pdf.pages():
+        for number, text, image_ratio in pdf.pages(include_text=not force_ocr):
             signals = measure_page(text, image_ratio)
             route, warnings = classify_page(text, signals, config)
+            if force_ocr:
+                route = PageRoute.SCANNED
             page_reports.append(PageReport(number, route, signals, warnings))
-            if route in (PageRoute.SCANNED, PageRoute.SUSPECT):
+            if force_ocr or route in (PageRoute.SCANNED, PageRoute.SUSPECT):
                 ocr_pages.append(number)
             else:
                 texts[number - 1] = text
@@ -193,25 +201,28 @@ def process_file(
     force: bool = False,
     ocr_semaphore: threading.BoundedSemaphore | None = None,
     apply_cleaning: bool = True,
+    force_ocr: bool = False,
 ) -> dict[str, Any]:
-    """Process one supported file and emit TXT plus a JSON route report."""
+    """Process one supported file and emit extracted text plus a JSON route report."""
     source = Path(path)
     if not source.is_file():
         raise FileNotFoundError(source)
     started = time.perf_counter()
+    config.ocr_markdown = force_ocr
     config.output_dir.mkdir(parents=True, exist_ok=True)
     if progress:
         progress(f"Reading {source.name}")
     source_hash = _sha256(source.read_bytes())
     source_key = str(source.resolve())
-    config_hash = _config_hash(config, apply_cleaning)
+    config_hash = _config_hash(config, apply_cleaning, force_ocr)
     cache = PipelineCache(config.cache_db)
     adapter = ocr_adapter or create_adapter(config)
     semaphore = ocr_semaphore
     if semaphore is None and config.ocr_concurrency > 0:
         semaphore = threading.BoundedSemaphore(max(1, config.ocr_concurrency))
     stem = _safe_stem(source, source_hash)
-    output_path = config.output_dir / f"{stem}.txt"
+    output_extension = "md" if force_ocr and source.suffix.lower() == ".pdf" else "txt"
+    output_path = config.output_dir / f"{stem}.{output_extension}"
     report_path = config.output_dir / f"{stem}.report.json"
 
     if not force and cache.is_complete(source_key, source_hash, config_hash) and output_path.is_file() and report_path.is_file():
@@ -232,7 +243,7 @@ def process_file(
 
     if extension == ".pdf":
         original_pages, cleaned_pages, page_reports = _process_pdf(
-            source, config, adapter, cache, semaphore, progress, apply_cleaning,
+            source, config, adapter, cache, semaphore, progress, apply_cleaning, force_ocr,
         )
     elif extension in {".txt", ".md"}:
         text = extract_text_file(source)
@@ -253,7 +264,15 @@ def process_file(
     else:
         raise ValueError(f"Unsupported file type '{extension}'. Use PDF, TXT, MD, or DOCX.")
 
-    output_text = _join_pages(cleaned_pages, config)
+    if force_ocr and extension == ".pdf":
+        output_text = "\n\n".join(
+            f"<!-- Original PDF page {number} -->\n\n{page_text.strip() or '[BLANK_PAGE]'}"
+            for number, page_text in enumerate(cleaned_pages, start=1)
+        )
+        if output_text:
+            output_text += "\n"
+    else:
+        output_text = _join_pages(cleaned_pages, config)
     if progress:
         progress(f"Writing {output_path.name}")
     output_path.write_text(output_text, encoding="utf-8")
@@ -285,6 +304,9 @@ def process_file(
     if not apply_cleaning:
         report_data.update(stage="ocr", page_texts=original_pages,
                            page_markers=[config.include_page_markers, config.page_marker_template])
+    if force_ocr and extension == ".pdf":
+        report_data["forced_ocr"] = True
+        report_data["output_format"] = "markdown"
     if apply_cleaning and config.semantic_rules_enabled:
         from .rules.tables import load_table
         from .settings import load_json
@@ -352,9 +374,11 @@ def process_batch(
     force: bool = False,
     ocr_adapter: Any | None = None,
     apply_cleaning: bool = True,
+    force_ocr: bool = False,
 ) -> dict[str, Any]:
     """Process a group of files concurrently and summarize outcomes in input order."""
     targets = [Path(path) for path in paths]
+    config.ocr_markdown = force_ocr
     total = len(targets)
     # OCR_CONCURRENCY=0 means no batch-wide cap; each page call starts immediately.
     semaphore = (threading.BoundedSemaphore(max(1, config.ocr_concurrency))
@@ -374,6 +398,7 @@ def process_batch(
             return process_file(
                 path, config, ocr_adapter=adapter, progress=emit,
                 force=force, ocr_semaphore=semaphore, apply_cleaning=apply_cleaning,
+                force_ocr=force_ocr,
             )
         except Exception as exc:
             logging.getLogger("corpus_pipeline").error(

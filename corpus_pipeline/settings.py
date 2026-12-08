@@ -73,7 +73,13 @@ class TrainingSettings:
     metadata_max_tokens: int = field(default_factory=lambda: int(os.getenv("METADATA_MAX_TOKENS", "4096")))
     metadata_chunk_chars: int = field(default_factory=lambda: int(os.getenv("METADATA_CHUNK_CHARS", "6000")))
     metadata_semantic_enabled: bool = field(default_factory=lambda: env_bool("METADATA_SEMANTIC_ENABLED"))
+    metadata_chunker: str = field(default_factory=lambda: os.getenv(
+        "METADATA_CHUNKER", "semantic" if env_bool("METADATA_SEMANTIC_ENABLED") else "recursive"))
     metadata_embedding_model: str = field(default_factory=lambda: os.getenv("METADATA_EMBEDDING_MODEL", ""))
+    metadata_neural_model: str = field(default_factory=lambda: os.getenv(
+        "METADATA_NEURAL_MODEL", "mirth/chonky_modernbert_base_1"))
+    metadata_neural_device: str = field(default_factory=lambda: os.getenv("METADATA_NEURAL_DEVICE", "cpu"))
+    metadata_neural_min_chars: int = field(default_factory=lambda: int(os.getenv("METADATA_NEURAL_MIN_CHARS", "10")))
     metadata_semantic_threshold: float = field(default_factory=lambda: float(os.getenv("METADATA_SEMANTIC_THRESHOLD", "0.8")))
     metadata_chunk_tokens: int = field(default_factory=lambda: int(os.getenv("METADATA_CHUNK_TOKENS", "2048")))
     metadata_similarity_window: int = field(default_factory=lambda: int(os.getenv("METADATA_SIMILARITY_WINDOW", "3")))
@@ -94,8 +100,11 @@ class TrainingSettings:
         """Validate only metadata knobs so legacy commands keep their defaults."""
         if min(self.metadata_max_calls, self.metadata_max_attempts, self.metadata_max_tokens,
                self.metadata_chunk_chars, self.metadata_chunk_tokens, self.metadata_similarity_window,
-               self.metadata_promotion_documents, self.metadata_eval_min_examples) < 1:
+               self.metadata_neural_min_chars, self.metadata_promotion_documents,
+               self.metadata_eval_min_examples) < 1:
             raise ValueError("Metadata budgets, chunk sizes, windows, and recurrence must be positive.")
+        if self.metadata_chunker not in {"recursive", "semantic", "neural"}:
+            raise ValueError("METADATA_CHUNKER must be recursive, semantic, or neural.")
         if self.metadata_skip_window != 0:
             raise ValueError("METADATA_SKIP_WINDOW must be 0: canonical chunks must remain contiguous.")
         if self.metadata_include_delim not in {"prev", "next"} or not self.metadata_delimiters or any(

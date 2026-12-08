@@ -264,6 +264,24 @@ def synthesize_chunks(records: list[dict], config: PipelineConfig, *, questions_
                 and len(row.get("text", "").strip()) >= config.min_article_chars][:limit]
     # Repeated uploads must not race on the same checkpoint file.
     selected = list({fingerprint(row): row for row in selected}.values())
+    records_by_id = {}
+    adjacent_ids_by_id = {}
+    rows_by_doc = {}
+    for index, item in enumerate(records):
+        provenance = item.get("provenance", {})
+        chunk_id = provenance.get("unit_id") or item.get("uuid", "")
+        doc_id = provenance.get("document_id") or item.get("source", f"row-{index}")
+        if chunk_id:
+            records_by_id.setdefault(chunk_id, item)
+        rows_by_doc.setdefault(doc_id, []).append((index, chunk_id, item))
+    for group in rows_by_doc.values():
+        group.sort(key=lambda entry: (entry[2].get("provenance", {}).get("char_start", -1),
+                                      entry[2].get("provenance", {}).get("char_end", -1)))
+        for index, (_, chunk_id, _) in enumerate(group):
+            if chunk_id:
+                adjacent_ids_by_id[chunk_id] = {candidate for candidate in (
+                    group[index - 1][1] if index else "",
+                    group[index + 1][1] if index + 1 < len(group) else "") if candidate}
     templates = prompt_templates(general=True)
     legal_templates = prompt_templates()
     output = config.stage_output_dir / "synthesis"
@@ -289,9 +307,24 @@ def synthesize_chunks(records: list[dict], config: PipelineConfig, *, questions_
         # old JORADP schema as a compatibility path for previously saved chunks.
         legal = (row.get("document_type") == "structured_legal" or
                  ("document_type" not in row and bool(row.get("law_number"))))
+        original_text = row["text"]
+        current_id = provenance.get("unit_id") or row.get("uuid", "")
+        requested_ids = row.get("referral_chunk_ids", [])
+        if not isinstance(requested_ids, list):
+            requested_ids = []
+        referral_ids = list(dict.fromkeys(
+            item for item in requested_ids
+            if isinstance(item, str) and item in adjacent_ids_by_id.get(current_id, set())
+            and item in records_by_id))
+        referral_chunks = [(chunk_id, records_by_id[chunk_id]) for chunk_id in referral_ids]
+        generation_text = original_text
+        if referral_chunks:
+            context = "\n\n".join(f"[Referenced adjacent chunk {chunk_id}]\n{item.get('text', '')}"
+                                   for chunk_id, item in referral_chunks)
+            generation_text += f"\n\nREFERENCED CONTEXT (supplementary; original chunk above):\n{context}"
         unit = SynthesisUnit(provenance.get("cleaned_source_file", provenance.get("source_file", row["source"])),
                              provenance.get("cleaned_sha256", provenance.get("source_sha256", "")),
-                             row["text"], "statutory_law" if legal else "general",
+                             generation_text, "statutory_law" if legal else "general",
                              "", "",
                              row.get("article_numbers") or [m["number"] for m in ARTICLE_PATTERN.finditer(row["text"])],
                              provenance.get("pages", []), char_start=provenance.get("char_start"),
@@ -312,6 +345,9 @@ def synthesize_chunks(records: list[dict], config: PipelineConfig, *, questions_
                                    stop_after="question" if questions_only else None, on_phase=on_phase)
             if result["status"] == "pending_review":
                 result["provenance"].update(provenance)
+                result["source_text"] = original_text
+                if "referral_chunk_ids" in row:
+                    result["referral_chunk_ids"] = referral_ids
                 result.update({k: v for k, v in exports["answer"].items() if k != "provenance"})
             if progress:
                 progress(f"Generated unit {index + 1}/{len(selected)}")

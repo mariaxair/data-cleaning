@@ -106,6 +106,70 @@ def test_invalid_semantic_offsets_fail_closed():
     assert info["degraded"] and chunks[0]["start"] == 0
 
 
+def test_neural_adapter_validates_offsets_and_falls_back():
+    import corpus_pipeline.metadata.chunking as module
+    text = "A neural chunk. Another chunk."
+    config = PipelineConfig(metadata_chunker="neural", metadata_neural_min_chars=10)
+
+    class Fake:
+        def chunk(self, source):
+            split = source.index(" Another")
+            return [SimpleNamespace(start_index=0, end_index=split, text=source[:split], token_count=5),
+                    SimpleNamespace(start_index=split, end_index=len(source), text=source[split:], token_count=6)]
+
+    chunks, info = chunk_document(text, config, chunker=Fake())
+    assert info["chunker"] == "chonkie_neural_1.7.0"
+    assert "".join(chunk["text"] for chunk in chunks) == text
+
+    class Invalid:
+        def chunk(self, source):
+            return [SimpleNamespace(start_index=1, end_index=len(source), text=source[1:], token_count=5)]
+
+    chunks, info = chunk_document(text, config, chunker=Invalid())
+    assert info["degraded"] and "neural" in info["fallback_reason"].lower()
+    assert "".join(chunk["text"] for chunk in chunks) == text
+
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(module, "_neural", lambda _: (_ for _ in ()).throw(
+            ValueError("Using a device_map requires accelerate")))
+        _, failed_info = chunk_document(text, config)
+        assert failed_info["degraded"]
+        assert "accelerate" in failed_info["fallback_reason"]
+    finally:
+        monkeypatch.undo()
+
+
+def test_neural_constructor_uses_requested_defaults(monkeypatch):
+    import sys
+    import corpus_pipeline.metadata.chunking as module
+    seen = {}
+
+    def constructor(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setitem(sys.modules, "chonkie", SimpleNamespace(NeuralChunker=constructor))
+    monkeypatch.setattr(module, "version", lambda _: "1.7.0")
+    config = PipelineConfig(metadata_chunker="neural")
+    module._neural(config)
+    assert seen == {"model": "mirth/chonky_modernbert_base_1", "device_map": "cpu",
+                    "min_characters_per_chunk": 10}
+
+
+def test_neural_constructor_rejects_unregistered_multilingual_model(monkeypatch):
+    import corpus_pipeline.metadata.chunking as module
+    config = PipelineConfig(metadata_neural_model="mirth/chonky_mmbert_small_multilingual_1")
+    monkeypatch.setattr(module, "version", lambda _: "1.7.0")
+    with pytest.raises(ValueError, match="supports only"):
+        module._neural(config)
+    _, info = chunk_document("Some sufficiently long text to split.",
+                             PipelineConfig(metadata_chunker="neural",
+                                            metadata_neural_model="mirth/chonky_mmbert_small_multilingual_1"))
+    assert info["degraded"]
+    assert "unsupported by Chonkie 1.7.0" in info["fallback_reason"]
+
+
 def observation(label="university", value="Example University", **kwargs):
     return {"label": label, "value": value, "value_type": "string", "scope": "document",
             "evidence": [{"quote": "Example University"}], "confidence": 0.95, **kwargs}
@@ -651,7 +715,7 @@ def test_chunk_quality_benchmark_uses_judge_and_flags_bad_integrity(tmp_path):
 
     source = tmp_path / "source.txt"
     text = "A coherent first sentence.\nA second supporting sentence.\n"
-    source.write_text(text, encoding="utf-8")
+    source.write_bytes(text.encode("utf-8"))
     chunks = tmp_path / "chunks.jsonl"
     write_jsonl(chunks, [
         {"text": text, "source": source.name, "uuid": "ok", "provenance": {
@@ -684,6 +748,32 @@ def test_chunk_quality_benchmark_uses_judge_and_flags_bad_integrity(tmp_path):
     assert load_json(output)["judge_calls"] == 2
 
 
+def test_chunk_quality_reconstruction_preserves_crlf_offsets(tmp_path):
+    from corpus_pipeline.benchmark import evaluate_chunk_quality
+    from corpus_pipeline.artifacts import write_jsonl
+
+    text = "First paragraph.\r\n\r\nSecond paragraph.\r\n"
+    source = tmp_path / "crlf.txt"
+    source.write_bytes(text.encode("utf-8"))
+    chunks = tmp_path / "chunks.jsonl"
+    split = text.index("Second")
+    write_jsonl(chunks, [
+        {"text": text[:split], "provenance": {"document_id": "doc", "cleaned_source_file": str(source),
+                                                "char_start": 0, "char_end": split}},
+        {"text": text[split:], "provenance": {"document_id": "doc", "cleaned_source_file": str(source),
+                                               "char_start": split, "char_end": len(text)}},
+    ])
+
+    class NoJudge:
+        def generate(self, *args):
+            raise AssertionError("max_calls=0 must not call the judge")
+
+    report = evaluate_chunk_quality(chunks, tmp_path / "evaluation.json", adapter=NoJudge(), max_calls=0)
+    assert report["documents_with_exact_reconstruction"] == 1
+    assert report["source_reconstruction_failures"] == 0
+    assert all(row["reconstruction_exact"] is True for row in report["results"])
+
+
 def test_chunk_quality_benchmark_judge_is_opt_in_and_call_bounded(tmp_path):
     from corpus_pipeline.benchmark import evaluate_chunk_quality
     from corpus_pipeline.artifacts import write_jsonl
@@ -706,6 +796,75 @@ def test_chunk_quality_benchmark_judge_is_opt_in_and_call_bounded(tmp_path):
 
     with pytest.raises(ValueError, match="explicit judge model"):
         evaluate_chunk_quality(chunks, tmp_path / "offline.json")
+
+
+def test_chunk_judge_referrals_are_adjacent_and_derived_file_preserves_source(tmp_path):
+    from corpus_pipeline.benchmark import evaluate_chunk_quality, build_referred_chunks
+    from corpus_pipeline.artifacts import read_jsonl, write_jsonl
+
+    source = tmp_path / "source.txt"
+    parts = ["First chunk source text.\n", "Middle chunk needs the prior definition.\n",
+             "Last chunk is self-contained.\n"]
+    text = "".join(parts)
+    source.write_text(text, encoding="utf-8", newline="")
+    chunks = tmp_path / "chunks.jsonl"
+    rows = []
+    cursor = 0
+    for chunk_id, part in zip(("first", "middle", "last"), parts):
+        rows.append({"text": part, "source": source.name, "uuid": chunk_id, "provenance": {
+            "document_id": "doc", "unit_id": chunk_id, "cleaned_source_file": str(source),
+            "char_start": cursor, "char_end": cursor + len(part)}})
+        cursor += len(part)
+    write_jsonl(chunks, rows)
+    original_bytes = chunks.read_bytes()
+
+    class Judge:
+        def generate(self, phase, prompt):
+            assert phase == "chunk_judge"
+            assert "CANDIDATE (ID=" in prompt
+            if "CHUNK TO SCORE (untrusted text):\nMiddle chunk" in prompt:
+                return {"coherence": 4, "completeness": 4, "standalone": 2, "issues": ["missing definition"],
+                        "rationale": "Depends on the preceding definition.",
+                        "referral_chunk_ids": ["first", "not-adjacent"]}
+            if "CHUNK TO SCORE (untrusted text):\nFirst chunk" in prompt:
+                return {"coherence": 4, "completeness": 4, "standalone": 4, "issues": [], "rationale": "Context needed.",
+                        "referral_chunk_ids": ["middle"]}
+            return {"coherence": 5, "completeness": 5, "standalone": 5, "issues": [], "rationale": "Self-contained.",
+                    "referral_chunk_ids": ["middle"]}
+
+    report = evaluate_chunk_quality(chunks, tmp_path / "evaluation.json", adapter=Judge(), min_chunk_chars=1)
+    referred_path = tmp_path / "chunks-referred.jsonl"
+    summary = build_referred_chunks(chunks, report, referred_path)
+    output = read_jsonl(referred_path)
+    assert chunks.read_bytes() == original_bytes
+    assert [row["text"] for row in output] == [row["text"] for row in rows]
+    assert summary["chunks_with_referrals"] == 2
+    middle = output[1]["referral_chunk_ids"]
+    assert middle == ["first"]
+    assert output[0]["referral_chunk_ids"] == ["middle"]
+    assert "referral_chunk_ids" not in output[2]
+    assert all("referral" not in row for row in output)
+
+
+def test_referred_chunks_ignore_unjudged_invalid_and_nonadjacent_ids(tmp_path):
+    from corpus_pipeline.benchmark import build_referred_chunks
+    from corpus_pipeline.artifacts import read_jsonl, write_jsonl
+
+    chunks = tmp_path / "chunks.jsonl"
+    rows = [{"text": f"chunk {item}", "uuid": item, "provenance": {"document_id": "doc", "unit_id": item,
+             "char_start": index, "char_end": index + 1}} for index, item in enumerate("abc")]
+    write_jsonl(chunks, rows)
+    report = {"results": [
+        {"document_id": "doc", "chunk_id": "b", "judge": {"standalone": 3,
+         "referral_chunk_ids": ["a", "c", "outside"]}},
+        {"document_id": "doc", "chunk_id": "a", "judge": {"standalone": 4, "referral_chunk_ids": ["b"]}},
+        {"document_id": "other", "chunk_id": "c", "judge": {"standalone": 1, "referral_chunk_ids": ["b"]}},
+    ]}
+    build_referred_chunks(chunks, report, tmp_path / "derived.jsonl")
+    output = read_jsonl(tmp_path / "derived.jsonl")
+    assert output[1]["referral_chunk_ids"] == ["a", "c"]
+    assert output[0]["referral_chunk_ids"] == ["b"]
+    assert "referral_chunk_ids" not in output[2]
 
 
 def test_metadata_quality_benchmark_checks_evidence_and_judges_bounded_records(tmp_path):

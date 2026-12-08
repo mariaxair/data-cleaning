@@ -8,6 +8,11 @@ from config import PipelineConfig
 from .legal import pages_for
 
 CHONKIE_VERSION = "1.7.0"
+NEURAL_SUPPORTED_MODELS = (
+    "mirth/chonky_distilbert_base_uncased_1",
+    "mirth/chonky_modernbert_base_1",
+    "mirth/chonky_modernbert_large_1",
+)
 
 
 def _semantic(config: PipelineConfig):
@@ -22,6 +27,21 @@ def _semantic(config: PipelineConfig):
         embedding_model=config.metadata_embedding_model, threshold=config.metadata_semantic_threshold,
         chunk_size=config.metadata_chunk_tokens, similarity_window=config.metadata_similarity_window,
         skip_window=0, delim=config.metadata_delimiters, include_delim=config.metadata_include_delim)
+
+
+def _neural(config: PipelineConfig):
+    """Build Chonkie's optional neural model chunker only when explicitly selected."""
+    if version("chonkie") != CHONKIE_VERSION:
+        raise ValueError(f"Unsupported optional chunker version; expected {CHONKIE_VERSION}.")
+    if not config.metadata_neural_model.strip():
+        raise ValueError("Set a neural chunker model explicitly.")
+    if config.metadata_neural_model.strip() not in NEURAL_SUPPORTED_MODELS:
+        supported = ", ".join(NEURAL_SUPPORTED_MODELS)
+        raise ValueError(f"NeuralChunker in Chonkie {CHONKIE_VERSION} supports only: {supported}")
+    from chonkie import NeuralChunker
+    return NeuralChunker(model=config.metadata_neural_model.strip(),
+                         device_map=config.metadata_neural_device.strip() or "cpu",
+                         min_characters_per_chunk=config.metadata_neural_min_chars)
 
 
 def recursive_spans(text: str, max_chars: int, max_tokens: int) -> list[tuple[int, int]]:
@@ -54,7 +74,12 @@ def chunk_document(text: str, config: PipelineConfig, *, legal_spans: list[dict]
     reason, selected = None, "legal_structure" if legal_spans is not None else "paragraph_recursive"
     spans = legal_spans
     if spans is None:
-        if config.metadata_semantic_enabled and not dry_run:
+        selected_chunker = config.metadata_chunker
+        # Preserve the pre-selector API for callers that opt into semantics by
+        # setting only metadata_semantic_enabled=True.
+        if selected_chunker == "recursive" and config.metadata_semantic_enabled:
+            selected_chunker = "semantic"
+        if selected_chunker == "semantic" and not dry_run:
             try:
                 proposal = (chunker or _semantic(config)).chunk(text) if text else []
                 candidate, cursor = [], 0
@@ -73,10 +98,45 @@ def chunk_document(text: str, config: PipelineConfig, *, legal_spans: list[dict]
             except Exception:
                 # Exceptions can contain paths/credentials; keep a fixed, actionable reason.
                 reason = "Semantic chunking unavailable or failed source/size validation; using deterministic fallback."
-        elif config.metadata_semantic_enabled:
+        elif selected_chunker == "neural" and not dry_run:
+            try:
+                proposal = (chunker or _neural(config)).chunk(text) if text else []
+                candidate, cursor = [], 0
+                for item in proposal:
+                    start, end = item.start_index, item.end_index
+                    if (type(start) is not int or type(end) is not int or start != cursor or
+                            not start < end <= len(text) or text[start:end] != item.text or
+                            end - start > config.metadata_chunk_chars or
+                            len(item.text) < config.metadata_neural_min_chars):
+                        raise ValueError("Unverified neural chunk offsets/size.")
+                    token_count = item.token_count if type(item.token_count) is int else None
+                    candidate.append({"start": start, "end": end, "token_count": token_count})
+                    cursor = end
+                if cursor != len(text):
+                    raise ValueError("Incomplete neural reconstruction.")
+                spans, selected = candidate, f"chonkie_neural_{CHONKIE_VERSION}"
+            except Exception as exc:
+                if config.metadata_neural_model.strip() not in NEURAL_SUPPORTED_MODELS:
+                    reason = (f"Neural model is unsupported by Chonkie {CHONKIE_VERSION}; supported IDs: "
+                              f"{', '.join(NEURAL_SUPPORTED_MODELS)}. Using deterministic fallback.")
+                else:
+                    import logging
+                    logging.getLogger(__name__).exception("Neural chunker failed; using deterministic fallback")
+                    message = str(exc).lower()
+                    if "accelerate" in message and ("require" in message or "install" in message):
+                        reason = ("Neural model loading requires the optional 'accelerate' package. "
+                                  "Install requirements-semantic.txt, then retry; using deterministic fallback.")
+                    else:
+                        reason = ("Neural chunking failed; check the application log for the cause. "
+                                  "Using deterministic fallback.")
+        elif selected_chunker == "neural":
+            reason = "Dry run: neural model was not initialized; fallback boundaries are provisional."
+        elif selected_chunker == "semantic":
             reason = "Dry run: semantic embeddings were not initialized; fallback boundaries are provisional."
-        else:
+        elif selected_chunker == "recursive":
             reason = "Semantic chunking disabled; using deterministic fallback (not semantic boundaries)."
+        else:
+            reason = "Semantic chunking is selected but not enabled; using deterministic fallback."
         if spans is None:
             spans = [{"start": start, "end": end} for start, end in recursive_spans(
                 text, config.metadata_chunk_chars, config.metadata_chunk_tokens)]

@@ -112,12 +112,12 @@ class PdfPageSource:
         with _PDF_LOCK:
             return self._document.page_count
 
-    def pages(self):
+    def pages(self, *, include_text: bool = True):
         """Yield (page number, text, image ratio) in document order."""
         for index in range(self.page_count):
             with _PDF_LOCK:
                 page = self._document[index]
-                text = _page_text(page)
+                text = _page_text(page) if include_text else ""
                 image_ratio = _image_coverage(page)
             yield index + 1, text, image_ratio
 

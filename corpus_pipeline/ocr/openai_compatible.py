@@ -36,18 +36,13 @@ class OpenAICompatibleAdapter(OCRAdapter):
 
     def _build_payload(self, image: bytes, language: list[str]) -> dict[str, Any]:
         b64 = base64.b64encode(image).decode("ascii")
-        langs = ", ".join(language) if language else "the language visible in the page"
         return {
             "model": self.config.ocr_model,
             "temperature": 0,
             "messages": [{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": (
-                        f"Transcribe this document page faithfully in {langs}. "
-                        "Preserve wording, numbers, dates, tables, and the source script. "
-                        "Do not translate, summarize, or add commentary. Return only the transcription."
-                    )},
+                    {"type": "text", "text": self.transcription_instruction(language)},
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
                 ],
             }],
