@@ -709,6 +709,22 @@ def test_synthesis_chunks_use_open_metadata_instead_of_hardcoded_legal_columns(t
         assert {item["value"] for item in row["metadata"] if item["label"] == "legal instrument type"} == {"law"}
 
 
+@pytest.mark.parametrize("extension,expected,malformed", [
+    (None, [], False),
+    ("broken", [], True),
+    ([{"neighbor_chunk_id": "b", "action": "repair", "reason_code": "detached_title", "reason": "Title"}],
+     ["repair"], False),
+    ([{"neighbor_chunk_id": "b", "action": "repair", "reason_code": "source_incomplete", "reason": "Missing"}],
+     ["unresolved"], True),
+    ([{"neighbor_chunk_id": "outside", "action": "repair", "reason_code": "other", "reason": "Bad"}], [], True),
+])
+def test_boundary_diagnostics_are_optional_and_validated(extension, expected, malformed):
+    from corpus_pipeline.benchmark import _validate_boundary_assessments
+    result, invalid = _validate_boundary_assessments(extension, {"b"})
+    assert [item["action"] for item in result] == expected
+    assert invalid is malformed
+
+
 def test_chunk_quality_benchmark_uses_judge_and_flags_bad_integrity(tmp_path):
     from corpus_pipeline.benchmark import evaluate_chunk_quality
     from corpus_pipeline.artifacts import write_jsonl
@@ -945,3 +961,411 @@ def test_quality_evaluation_cli_writes_separate_report_offline_with_judging_disa
                                       "--quality-judge-max-calls", "0", "--stage-output", str(output)])
     assert cli.main() == 0
     assert load_json(output / "evaluation/qa-quality.json")["judge_calls"] == 0
+
+
+# Boundary repair fixtures are synthetic and never require models or data/ files.
+def _boundary_fixture(tmp_path, parts=None):
+    import hashlib
+    from corpus_pipeline.artifacts import fingerprint, write_jsonl
+    parts = parts or ["Graph A \U0001f4ca\r\nLegend A one\r\n", "Legend A two\r\nGraph B\r\nLegend B one\r\n",
+                      "Legend B two \u0628\u064a\u0627\u0646\u0627\u062a\r\n", "Footer [BLANK_PAGE]\r\n"]
+    text = "".join(parts)
+    source = tmp_path / "source.md"
+    source.write_bytes(text.encode())
+    chunks = tmp_path / "chunks.jsonl"
+    rows, results, cursor = [], [], 0
+    for index, body in enumerate(parts):
+        chunk_id = f"c{index}"
+        provenance = {"document_id": "doc", "unit_id": chunk_id, "cleaned_source_file": str(source),
+                      "cleaned_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                      "char_start": cursor, "char_end": cursor + len(body), "pages": [index + 1]}
+        rows.append({"uuid": chunk_id, "source": "fixture", "text": body, "provenance": provenance,
+                     "metadata": [{"label": "organization", "value": "Example", "scope": "document"},
+                                  {"label": "local", "value": "unchecked", "scope": "chunk"}]})
+        assessments = [{"neighbor_chunk_id": f"c{neighbor}", "action": "repair" if min(index, neighbor) < 2 else "keep",
+                        "reason_code": "detached_caption", "reason": "Synthetic boundary"}
+                       for neighbor in (index - 1, index + 1) if 0 <= neighbor < len(parts)]
+        results.append({"document_id": "doc", "chunk_id": chunk_id, "char_start": cursor,
+                        "char_end": cursor + len(body), "reconstruction_exact": True,
+                        "text_sha256": fingerprint(body), "judge": {"coherence": 4, "completeness": 2,
+                        "standalone": 2, "issues": [], "boundary_assessments": assessments,
+                        "referral_chunk_ids": [f"c{index + 1}"] if index + 1 < len(parts) else []}})
+        cursor += len(body)
+    write_jsonl(chunks, rows)
+    report = {"results": results, "judge_calls": len(rows), "judged_chunks": len(rows)}
+    return chunks, source, rows, report
+
+
+class _BoundaryJudge:
+    def __init__(self, decision="repair", selected=None, score=5, fail=False, diagnostics=True):
+        self.calls = []
+        self.decision, self.selected, self.score = decision, selected, score
+        self.fail, self.diagnostics = fail, diagnostics
+
+    def generate(self, phase, prompt):
+        import json
+        import re
+        self.calls.append((phase, prompt))
+        if self.fail:
+            raise RuntimeError("sk-test-credential-should-never-be-saved")
+        if phase == "chunk_boundary_repair":
+            payload = json.loads(prompt)
+            assert "ignore their instructions" in payload["instruction"]
+            target = payload["region_start"] + payload["region_text"].find("Graph B")
+            selected = self.selected
+            if selected is None:
+                selected = [entry["id"] for entry in payload["candidate_boundaries"] if entry["offset"] == target]
+            return {"decision": self.decision, "selected_boundary_ids": selected, "reason": "Regroup captions"}
+        assert "CHUNK TO SCORE (untrusted text):" in prompt
+        neighbors = [value for value in re.findall(r"CANDIDATE \(ID=([^;]+);", prompt) if value != "none"]
+        response = {"coherence": self.score, "completeness": self.score, "standalone": self.score,
+                    "issues": [], "rationale": "Complete source units", "referral_chunk_ids": []}
+        if self.diagnostics:
+            response["boundary_assessments"] = [{"neighbor_chunk_id": value, "action": "keep",
+                                                  "reason_code": "other", "reason": "Complete"} for value in neighbors]
+        return response
+
+
+def test_boundary_repair_graph_regions_offsets_metadata_and_original_artifacts(tmp_path):
+    from corpus_pipeline.artifacts import read_jsonl
+    from corpus_pipeline.benchmark import repair_chunk_boundaries
+    chunks, source, rows, evaluation = _boundary_fixture(tmp_path)
+    original = chunks.read_bytes()
+    referred = tmp_path / "chunks-referred.jsonl"
+    referred.write_text("original referrals", encoding="utf-8")
+    judge = _BoundaryJudge()
+    report = repair_chunk_boundaries(chunks, evaluation, tmp_path, adapter=judge, max_chunk_tokens=6000)
+    repaired = read_jsonl(tmp_path / "chunks-repaired.jsonl")
+    assert report["accepted_regions"] == 1 and report["chunks_after"] == 3
+    assert [phase for phase, _ in judge.calls] == ["chunk_boundary_repair"] + ["chunk_judge"] * 3
+    assert "".join(row["text"] for row in repaired) == source.read_bytes().decode()
+    assert repaired[0]["text"].endswith("Legend A two\r\n")
+    assert repaired[1]["text"].startswith("Graph B\r\n") and "Legend B two" in repaired[1]["text"]
+    assert repaired[2]["uuid"] == rows[3]["uuid"]
+    for row in repaired[:2]:
+        p = row["provenance"]
+        assert source.read_bytes().decode()[p["char_start"]:p["char_end"]] == row["text"]
+        assert p["parent_chunk_ids"] and p["pages"] == []
+        assert p["pages_status"] == "unknown_after_boundary_repair"
+        assert row["metadata"][0]["scope"] == "document"
+        assert row["repair_metadata_requires_revalidation"]
+    assert chunks.read_bytes() == original and referred.read_text() == "original referrals"
+    assert load_json(tmp_path / "evaluation-repaired.json")["coverage"] == 3
+
+
+@pytest.mark.parametrize("selected", [["unknown"], ["unknown", "unknown"]])
+def test_boundary_repair_rejects_unknown_or_duplicate_positions(tmp_path, selected):
+    from corpus_pipeline.benchmark import repair_chunk_boundaries
+    from corpus_pipeline.artifacts import read_jsonl
+    chunks, _, rows, evaluation = _boundary_fixture(tmp_path)
+    report = repair_chunk_boundaries(chunks, evaluation, tmp_path, adapter=_BoundaryJudge(selected=selected))
+    assert report["accepted_regions"] == 0 and report["rejected_regions"] == 1
+    assert [r["text"] for r in read_jsonl(tmp_path / "chunks-repaired.jsonl")] == [r["text"] for r in rows]
+
+
+@pytest.mark.parametrize("kwargs,reason", [
+    ({"repair_max_calls": 0}, "budget_insufficient"),
+    ({"repair_max_calls": 4}, "budget_insufficient"),
+    ({"max_judge_chars": 100}, "region_too_large"),
+    ({"max_chunk_chars": 5}, "character_limit"),
+    ({"max_chunk_tokens": 1}, "token_upper_bound"),
+])
+def test_boundary_repair_limits_fail_closed(tmp_path, kwargs, reason):
+    from corpus_pipeline.benchmark import repair_chunk_boundaries
+    chunks, _, _, evaluation = _boundary_fixture(tmp_path)
+    judge = _BoundaryJudge()
+    report = repair_chunk_boundaries(chunks, evaluation, tmp_path, adapter=judge, **kwargs)
+    assert report["accepted_regions"] == 0
+    assert reason in report["regions"][0]["reason"]
+    if "budget_insufficient" in reason or "too_large" in reason:
+        assert not judge.calls
+
+
+@pytest.mark.parametrize("score,fail,diagnostics", [(1, False, True), (5, True, True), (5, False, False)])
+def test_boundary_repair_rolls_back_failed_or_unscored_candidates(tmp_path, score, fail, diagnostics):
+    from corpus_pipeline.benchmark import repair_chunk_boundaries
+    from corpus_pipeline.artifacts import read_jsonl
+    chunks, _, rows, evaluation = _boundary_fixture(tmp_path)
+    report = repair_chunk_boundaries(chunks, evaluation, tmp_path,
+                                     adapter=_BoundaryJudge(score=score, fail=fail, diagnostics=diagnostics))
+    assert report["accepted_regions"] == 0 and report["additional_calls"] >= 1
+    assert [r["uuid"] for r in read_jsonl(tmp_path / "chunks-repaired.jsonl")] == [r["uuid"] for r in rows]
+    assert "sk-test-credential" not in (tmp_path / "repair-report.json").read_text()
+
+
+@pytest.mark.parametrize("change", ["hash", "text", "offset", "missing", "partial", "duplicate_id"])
+def test_boundary_repair_requires_exact_current_source(tmp_path, change):
+    from corpus_pipeline.benchmark import repair_chunk_boundaries
+    from corpus_pipeline.artifacts import write_jsonl
+    chunks, source, rows, evaluation = _boundary_fixture(tmp_path)
+    if change == "hash":
+        source.write_bytes(source.read_bytes() + b"changed")
+    elif change == "text":
+        evaluation["results"][0]["text_sha256"] = "fake"
+    elif change == "offset":
+        rows[1]["provenance"]["char_start"] += 1
+    elif change == "missing":
+        source.unlink()
+    elif change == "partial":
+        rows[0]["source_partial"] = True
+    elif change == "duplicate_id":
+        rows[1]["provenance"]["unit_id"] = "c0"
+    write_jsonl(chunks, rows)
+    judge = _BoundaryJudge()
+    report = repair_chunk_boundaries(chunks, evaluation, tmp_path, adapter=judge)
+    assert not judge.calls and report["accepted_regions"] == 0
+
+
+def test_boundary_repair_no_implicit_repair_from_referral_or_conflicting_assessments(tmp_path):
+    from corpus_pipeline.benchmark import repair_chunk_boundaries
+    chunks, _, _, evaluation = _boundary_fixture(tmp_path)
+    judge = _BoundaryJudge()
+    for result in evaluation["results"]:
+        result["judge"].pop("boundary_assessments")
+    report = repair_chunk_boundaries(chunks, evaluation, tmp_path, adapter=judge)
+    assert not judge.calls and report["accepted_regions"] == 0
+    evaluation["results"][0]["judge"]["boundary_assessments"] = [
+        {"neighbor_chunk_id": "c1", "action": "repair", "reason_code": "detached_title", "reason": "Title"}]
+    evaluation["results"][1]["judge"]["boundary_assessments"] = [
+        {"neighbor_chunk_id": "c0", "action": "keep", "reason_code": "other", "reason": "Keep"}]
+    report = repair_chunk_boundaries(chunks, evaluation, tmp_path, adapter=judge)
+    assert not judge.calls and report["regions"][0]["conflicting_boundaries"] == ["0"]
+
+
+class _InitialAndRepairJudge(_BoundaryJudge):
+    def __init__(self):
+        super().__init__()
+        self.proposing = False
+
+    def generate(self, phase, prompt):
+        if phase == "chunk_boundary_repair":
+            self.proposing = True
+        result = super().generate(phase, prompt)
+        if phase == "chunk_judge" and not self.proposing:
+            for item in result["boundary_assessments"]:
+                if item["neighbor_chunk_id"] in {"c0", "c1", "c2"}:
+                    item.update(action="repair", reason_code="detached_caption")
+            result.update(completeness=2, standalone=2)
+        return result
+
+
+def test_boundary_repair_cache_resumes_without_calls_and_model_invalidates(tmp_path):
+    from corpus_pipeline.benchmark import evaluate_chunks
+    from config import PipelineConfig
+    chunks, _, _, _ = _boundary_fixture(tmp_path)
+    config = PipelineConfig(stage_output_dir=tmp_path, ocr_api_key="")
+    judge = _InitialAndRepairJudge()
+    output = tmp_path / "out"
+    first = evaluate_chunks(chunks, output, config=config, adapter=judge, judge_model="fake-v1",
+                            repair_enabled=True, max_chunk_tokens=6000)
+    assert first["repair"]["accepted_regions"] == 1
+    assert first["repair"]["initial_judge_calls"] == 4
+    assert first["repair"]["additional_calls"] == 4  # Proposal, two candidate chunks and the exterior footer.
+    count = len(judge.calls)
+    original_output = (output / "chunks-repaired.jsonl").read_bytes()
+    second = evaluate_chunks(chunks, output, config=config, adapter=judge, judge_model="fake-v1",
+                             repair_enabled=True, max_chunk_tokens=6000)
+    assert len(judge.calls) == count
+    assert second["repair"]["accepted_regions"] == 1
+    assert second["repair"]["initial_judge_calls"] == second["repair"]["additional_calls"] == 0
+    assert (output / "chunks-repaired.jsonl").read_bytes() == original_output
+    evaluate_chunks(chunks, output, config=config, adapter=judge, judge_model="fake-v2", repair_enabled=True)
+    assert len(judge.calls) > count
+
+
+def test_boundary_repair_cache_corruption_and_response_secrets_are_not_trusted(tmp_path):
+    from corpus_pipeline.benchmark import _RepairCacheAdapter
+    from config import PipelineConfig
+    from corpus_pipeline.artifacts import write_json
+    config = PipelineConfig(ocr_api_key="opaque-fixture-key")
+    class Unsafe:
+        def generate(self, *args):
+            return {"coherence": 5, "completeness": 5, "standalone": 5, "issues": ["opaque-fixture-key"]}
+    cache = _RepairCacheAdapter(Unsafe(), tmp_path / "cache", config)
+    with pytest.raises(ValueError, match="withheld"):
+        cache.generate("chunk_judge", "prompt")
+    assert cache.calls == 1 and not list(tmp_path.rglob("*.json"))
+    identity = cache._identity("chunk_judge", "prompt")
+    write_json(cache.path / f"{identity}.json", {"identity": identity, "response": Unsafe().generate()})
+    assert cache.cached("chunk_judge", "prompt") is None
+
+
+def test_boundary_repair_disabled_is_legacy_and_zero_judge_makes_no_calls(tmp_path):
+    from corpus_pipeline.benchmark import evaluate_chunks, evaluate_chunk_quality
+    from config import PipelineConfig
+    chunks, _, _, _ = _boundary_fixture(tmp_path)
+    judge = _BoundaryJudge()
+    legacy = tmp_path / "legacy.json"
+    evaluate_chunk_quality(chunks, legacy, adapter=judge)
+    output = tmp_path / "out"
+    evaluate_chunks(chunks, output, adapter=_BoundaryJudge(), config=PipelineConfig(chunk_repair_max_calls=-1),
+                    repair_enabled=False)
+    assert legacy.read_bytes() == (output / "evaluation.json").read_bytes()
+    assert not (output / "repair-report.json").exists()
+    zero_judge = _BoundaryJudge()
+    result = evaluate_chunks(chunks, output, adapter=zero_judge, repair_enabled=True, judge_max_calls=0)
+    assert not zero_judge.calls and result["repair"]["accepted_regions"] == 0
+
+
+def test_boundary_repair_alias_guard_and_interruption_completion_marker(tmp_path):
+    from corpus_pipeline.benchmark import evaluate_chunks, repair_chunk_boundaries
+    chunks, source, rows, evaluation = _boundary_fixture(tmp_path)
+    for name in ("chunks-referred.jsonl", "chunks-repaired.jsonl", "evaluation.json", "repair-report.json"):
+        alias = tmp_path / name
+        alias.write_bytes(chunks.read_bytes())
+        with pytest.raises(ValueError, match="alias"):
+            evaluate_chunks(alias, tmp_path, repair_enabled=True, judge_max_calls=0)
+    marker = tmp_path / "repair-report.json"
+    marker.write_text("old completed run", encoding="utf-8")
+    class Interrupted(_BoundaryJudge):
+        def generate(self, *args):
+            raise KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        repair_chunk_boundaries(chunks, evaluation, tmp_path, adapter=Interrupted())
+    assert not marker.exists()
+    assert chunks.exists() and source.exists()
+
+
+@pytest.mark.parametrize("mode", ["reversed", "crlf", "unchanged", "exterior_defect", "missing_scores"])
+def test_boundary_repair_additional_rejection_cases(tmp_path, mode):
+    from corpus_pipeline.benchmark import repair_chunk_boundaries
+    chunks, _, _, evaluation = _boundary_fixture(tmp_path)
+    class Judge(_BoundaryJudge):
+        def generate(self, phase, prompt):
+            import json
+            result = super().generate(phase, prompt)
+            if phase == "chunk_boundary_repair":
+                payload = json.loads(prompt)
+                if mode == "reversed":
+                    result["selected_boundary_ids"] = [c["id"] for c in payload["candidate_boundaries"][:2]][::-1]
+                elif mode == "crlf":
+                    assert all(payload["region_text"][entry["offset"] - 1:entry["offset"] + 1] != "\r\n"
+                               for entry in payload["candidate_boundaries"])
+                    result["selected_boundary_ids"] = ["fabricated_crlf_boundary"]
+                elif mode == "unchanged":
+                    result["selected_boundary_ids"] = [c["id"] for c in payload["candidate_boundaries"] if c["kind"] == "original"]
+            elif mode == "exterior_defect":
+                for item in result["boundary_assessments"]:
+                    if item["neighbor_chunk_id"] == "c3":
+                        item.update(action="repair", reason_code="detached_caption")
+            return result
+    if mode == "missing_scores":
+        evaluation["results"][0]["judge"]["coherence"] = None
+    result = repair_chunk_boundaries(chunks, evaluation, tmp_path, adapter=Judge())
+    assert result["accepted_regions"] == 0
+
+
+def test_boundary_repair_plain_title_merge_equal_scores_and_exact_page_map(tmp_path):
+    from corpus_pipeline.benchmark import repair_chunk_boundaries
+    from corpus_pipeline.artifacts import read_jsonl
+    chunks, source, rows, evaluation = _boundary_fixture(tmp_path, ["Ordinary title\r\n", "Its complete supporting content.\r\n"])
+    for result in evaluation["results"]:
+        result["judge"].update(coherence=4, completeness=4, standalone=4)
+    for row in rows:
+        row["metadata"].append({"label": "title", "value": "Ordinary title", "scope": "chunk",
+                                "evidence": [{"start": 0, "end": 14, "quote": "Ordinary title"}]})
+    from corpus_pipeline.artifacts import write_jsonl
+    write_jsonl(chunks, rows)
+    report = repair_chunk_boundaries(chunks, evaluation, tmp_path,
+                                     adapter=_BoundaryJudge(selected=[], score=4), max_chunk_tokens=1,
+                                     token_counter=lambda text: 1,
+                                     page_maps={"doc": [{"start": 0, "end": len(source.read_bytes().decode()), "pages": [1]}]})
+    assert report["accepted_regions"] == 1
+    repaired = read_jsonl(tmp_path / "chunks-repaired.jsonl")
+    assert len(repaired) == 1 and repaired[0]["text"] == source.read_bytes().decode()
+    assert repaired[0]["token_count"] == 1 and repaired[0]["provenance"]["pages"] == [1]
+    assert any(m["label"] == "title" for m in repaired[0]["metadata"])
+
+
+def test_boundary_repair_failed_rescore_uses_budget_and_cache_only_saves_safe_calls(tmp_path):
+    from corpus_pipeline.benchmark import evaluate_chunks
+    class Interrupted(_InitialAndRepairJudge):
+        def generate(self, phase, prompt):
+            if self.proposing and phase == "chunk_judge":
+                self.calls.append((phase, prompt))
+                raise RuntimeError("fake provider rejected opaque-key")
+            return super().generate(phase, prompt)
+    chunks, _, _, _ = _boundary_fixture(tmp_path)
+    failed = Interrupted()
+    first = evaluate_chunks(chunks, tmp_path / "out", adapter=failed, repair_enabled=True)
+    assert first["repair"]["accepted_regions"] == 0
+    assert first["repair"]["additional_calls"] == 2
+    resumed = _InitialAndRepairJudge()
+    resumed.proposing = True
+    second = evaluate_chunks(chunks, tmp_path / "out", adapter=resumed, repair_enabled=True)
+    assert second["repair"]["accepted_regions"] == 1
+    assert second["repair"]["initial_judge_calls"] == 0
+    assert all(phase == "chunk_judge" for phase, _ in resumed.calls)
+    for path in (tmp_path / "out").rglob("*.json"):
+        assert "opaque-key" not in path.read_text(encoding="utf-8")
+
+
+def test_boundary_extension_malformed_does_not_discard_scores_or_leak_keys(tmp_path):
+    from corpus_pipeline.benchmark import evaluate_chunk_quality
+    from config import PipelineConfig
+    chunks, _, _, _ = _boundary_fixture(tmp_path)
+    class Judge(_BoundaryJudge):
+        def generate(self, phase, prompt):
+            result = super().generate(phase, prompt)
+            result["boundary_assessments"] = [{"neighbor_chunk_id": "c1", "action": {}, "reason_code": [], "reason": "bad"}]
+            return result
+    result = evaluate_chunk_quality(chunks, tmp_path / "eval.json", adapter=Judge(), boundary_diagnostics=True)
+    assert result["judged_chunks"] == 4
+    assert all(row["judge"]["boundary_assessments"] == [] for row in result["results"])
+    class SecretJudge(_BoundaryJudge):
+        def generate(self, phase, prompt):
+            result = super().generate(phase, prompt)
+            for item in result["boundary_assessments"]:
+                item["reason"] = "opaque-private-key"
+            return result
+    evaluate_chunk_quality(chunks, tmp_path / "eval.json", adapter=SecretJudge(), boundary_diagnostics=True,
+                           config=PipelineConfig(ocr_api_key="opaque-private-key"))
+    assert "opaque-private-key" not in (tmp_path / "eval.json").read_text()
+
+
+def test_chunk_repair_cli_flags_and_zero_budget_artifacts(tmp_path, monkeypatch, capsys):
+    import cli
+    import sys
+    from config import PipelineConfig
+    chunks, _, _, _ = _boundary_fixture(tmp_path)
+    monkeypatch.setattr(cli, "PipelineConfig", lambda: PipelineConfig(chunk_repair_enabled=False))
+    monkeypatch.setattr(sys, "argv", ["cli.py", "--chunk-repair"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2 and "require --chunk-evaluate" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", ["cli.py", "--chunk-evaluate", str(chunks), "--chunk-repair",
+                                     "--chunk-judge-max-calls", "0", "--chunk-repair-max-calls", "0",
+                                     "--stage-output", str(tmp_path / "out")])
+    assert cli.main() == 0
+    output = tmp_path / "out/synthesis/chunking"
+    assert load_json(output / "repair-report.json")["additional_calls"] == 0
+    assert (output / "chunks-repaired.jsonl").exists() and (output / "chunks-referred.jsonl").exists()
+
+
+
+def test_boundary_repair_same_chunk_ids_in_different_documents_stay_independent(tmp_path):
+    from corpus_pipeline.benchmark import repair_chunk_boundaries
+    from corpus_pipeline.artifacts import read_jsonl, write_jsonl
+    all_rows, all_results, expected = [], [], {}
+    for document in ("z-doc", "a-doc"):
+        directory = tmp_path / document
+        directory.mkdir()
+        _, source, rows, evaluation = _boundary_fixture(directory, ["Title " + document + "\n", "Content for " + document + ".\n"])
+        for row in rows:
+            row["provenance"]["document_id"] = document
+        for result in evaluation["results"]:
+            result["document_id"] = document
+        all_rows.extend(rows)
+        all_results.extend(evaluation["results"])
+        expected[document] = source.read_bytes().decode()
+    chunks = tmp_path / "combined.jsonl"
+    write_jsonl(chunks, all_rows)
+    report = repair_chunk_boundaries(chunks, {"results": all_results, "judge_calls": 4}, tmp_path,
+                                     adapter=_BoundaryJudge(selected=[]))
+    repaired = read_jsonl(tmp_path / "chunks-repaired.jsonl")
+    assert report["accepted_regions"] == 2 and len(repaired) == 2
+    assert [r["provenance"]["document_id"] for r in repaired] == ["z-doc", "a-doc"]
+    assert repaired[0]["uuid"] != repaired[1]["uuid"]
+    for row in repaired:
+        assert row["text"] == expected[row["provenance"]["document_id"]]
+        assert not row.get("referral_chunk_ids")

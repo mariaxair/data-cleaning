@@ -1359,3 +1359,178 @@ fields with defaults, and processor.py adds benchmark artifacts.
 All stage implementations, prompts, empty starter data, regression tests, the offline example,
 and this guide are additions. No keys were inspected or staged, no network/model calls or downloads
 were performed, no packages were installed, and no commits/pushes/history edits were made.
+
+
+## Semantic chunk boundary repair
+
+Implemented as an opt-in post-processing operation at the existing chunk judge/referral stage.
+It does not modify Chonkie, OCR, Cleaning, Governance or Review. Heading markers remain source
+characters, never a prescribed hierarchy. The initial judge prompt is unchanged when disabled;
+a regression test compares serialized legacy and disabled-mode evaluation outputs byte for byte.
+
+### Flow and acceptance
+
+```mermaid
+flowchart TD
+    Original[Original chunks.jsonl] --> Judge[Initial judge: scores, referrals, optional boundary assessments]
+    Judge -->|keep or reference| Retain[Retain source spans]
+    Judge -->|explicit repair, no conflicting diagnosis| Region[Connected defective boundaries]
+    Region --> Integrity[Verify source SHA, IDs, offsets, exact slices and complete coverage]
+    Integrity --> Budget[Reserve proposal plus worst-case candidate and exterior rescoring calls]
+    Budget --> Proposal[Model selects ordered candidate boundary IDs]
+    Proposal --> Checks[Validate count, offsets, CRLF, character and token limits]
+    Checks --> Rescore[Same judge rubric with candidate text and new adjacent context]
+    Rescore --> Gate{Integrity and score gates pass?}
+    Gate -->|yes| Accept[Accept derived source slices with lineage]
+    Gate -->|no| Fallback[Keep originals and record reason]
+    Retain --> Publish[Complete derived corpus and explicit score coverage]
+    Accept --> Publish
+    Fallback --> Publish
+```
+
+ASCII: original -> judge -> explicit defect -> connected region -> integrity/budget -> candidate
+IDs -> constraints -> rescore -> accept or original fallback -> complete derived corpus.
+
+Every assessment contains `neighbor_chunk_id`, `action` (`keep`, `reference`, `repair`, `unresolved`),
+`reason_code` and `reason`. Reasons: `detached_title`, `detached_caption`, `split_table`,
+`split_sentence`, `mixed_units`, `context_dependency`, `source_incomplete`, `insufficient_context`,
+`other`. Missing extension fields are compatible with older judges. Malformed extension items do
+not discard valid numeric scores. Conflicting diagnoses prevent repair; source incompleteness
+alone is never converted to a segmentation fix. References and small chunks alone do not trigger it.
+
+A region is the connected component of explicitly defective adjacent edges. The source must still
+exist at its saved path, have the saved SHA-256, reconstruct exactly from all document chunks and
+match the evaluation's IDs, offsets and text fingerprints. Partial/damaged documents and duplicate
+chunk identities are withheld. Source is decoded as UTF-8 with BOM support and CRLF preserved.
+Candidate positions are computed by code from original boundaries and line/sentence/word ends;
+the model only selects ordered IDs, not new text or numeric offsets. Positions inside CRLF and
+outer endpoints are excluded. Empty selection means merge; output count cannot exceed input count.
+The complete region, complete immediate exterior contexts and candidate list must fit 12,000
+characters. Oversized connected regions are left unresolved, never arbitrarily fragmented.
+
+Candidate/exterior rescoring uses the same judge prompt/rubric and explicit diagnostics for every
+adjacent boundary. Every candidate dimension must meet the original region minimum; completeness
+and standalone must each be at least 3. Their minima must improve, or the original boundary defect
+must disappear. New defective or unresolved boundaries are rejected. Exterior scores must be
+available and cannot regress. Failure, missing diagnostics, invalid output or insufficient budget
+causes rollback. No repair is accepted without rescore. Subsequent regions with overlapping
+rescoring neighborhoods are conservatively deferred, preserving the validity of accepted context.
+
+### Modules, configuration and artifacts
+
+| File | Responsibility / entry points |
+| --- | --- |
+| `corpus_pipeline/benchmark.py` | Optional diagnostic validation; unchanged/shared judge template; `_RepairCacheAdapter`; `evaluate_chunks` GUI/CLI orchestration; public repair entry point |
+| `corpus_pipeline/metadata/repair.py` | Single focused repair module: region grouping, integrity checks, deterministic candidates, scoring gates, lineage, derived publication |
+| `corpus_pipeline/settings.py` | Default-off fields and targeted `validate_chunk_repair` |
+| `app.py` | Synthesis evaluation checkbox/budget, live chunk limits, downloads, explicit agent input selector |
+| `cli.py` | `--chunk-repair` / `--no-chunk-repair` / `--chunk-repair-max-calls`; repair requires evaluation |
+| `corpus_pipeline/synthesis/runner.py` | Resolve referrals within document identity; existing generation identity follows exact text, context and spans |
+
+| Knob | Default | Effect |
+| --- | --- | --- |
+| `CHUNK_REPAIR_ENABLED` | `false` | Add boundary diagnostics and repair after evaluation only |
+| `CHUNK_REPAIR_MAX_CALLS` | `20` | Shared additional proposal + rescoring attempt budget |
+| `--chunk-judge-max-calls` | `100` | Separate initial evaluation budget; 0 prevents all model repair |
+| `--chunk-judge-model` | `SYNTHESIS_MODEL` | Existing explicit judge model/provider; also used for rescore |
+| `METADATA_CHUNK_CHARS` | existing configured default | Maximum candidate characters; GUI uses current displayed value |
+| `METADATA_CHUNK_TOKENS` | existing configured default | Maximum candidate tokens; GUI uses current displayed value |
+
+Only two new persistent settings were added. Existing provider settings and retries are reused.
+No embedding/model initialization, new dependency or network request occurs in offline tests.
+`repair_chunk_boundaries` also accepts an injected `token_counter` and exact per-document `page_maps`
+for callers that already have them. No tokenizer is downloaded. By default the bound is UTF-8 byte
+length, following the existing recursive fallback convention; this is safe but conservative for Arabic.
+
+`chunks.jsonl` and source Markdown are untouched. Changed spans get deterministic new unit IDs
+and UUIDs incorporating document/source identity and offsets; unchanged spans keep identities.
+Repaired rows record contributing `parent_chunk_ids`, source hashes, recomputed text SHA/character
+sizes, token verification and historical parent page ranges. Page attribution is explicit unknown
+without an exact map, not a union presented as certain. Article numbers are re-extracted from the
+new source slice. Document-scoped metadata is retained; chunk-local evidence must match exact
+quotes fully within the new span, otherwise it goes to `repair_metadata_requires_revalidation`.
+The metadata registry/documents are never rewritten. Referrals are recalculated against final
+adjacency within each document; removed IDs are dropped and counted as requiring reassessment.
+Coverage distinguishes rescored, unchanged and unscored chunks; rejected-proposal scores are not
+published as final scores.
+
+```mermaid
+flowchart LR
+    Source[Cleaned source plus original chunks] --> Initial[Initial evaluation.json]
+    Initial --> Ref[Original chunks-referred.jsonl]
+    Initial --> Repair[Repair orchestration]
+    Cache[(repair-cache)] <--> Repair
+    Repair --> Chunks[chunks-repaired.jsonl]
+    Repair --> Eval[evaluation-repaired.json]
+    Repair --> Report[repair-report.json completion marker]
+    Chunks -->|explicit user selection| Agents[Question and answer agents]
+    Ref -->|explicit user selection| Agents
+```
+
+ASCII: source -> evaluation -> original referrals; evaluation + cache -> repaired chunks + new
+scores + completion report; explicitly selected original/referred/repaired file -> agents.
+
+### Cache, failures and recovery
+
+The initial enabled-mode judge, proposal and rescore responses are cached separately. Keys include
+protocol version, exact prompt hash, provider/endpoint, selected judge model, request settings,
+input/source hashes and effective size settings, excluding credentials. Cache hits are schema-checked
+again and then validated against the current adjacency/candidates. Unsafe responses and provider
+error details are never persisted. Corrupt cache entries are ignored. Successful calls survive later
+failure/interruption. A repeated identical completed run needs zero new adapter requests; failures
+or invalid responses consume the logical attempt budget. Existing HTTP retries may make several
+transport requests per logical attempt; the report does not claim to count billed tokens or price.
+
+Before proposing a region, reserve one proposal plus its original chunk count and exterior neighbor
+count in possible rescoring attempts. This prevents a proposal from using budget needed to validate
+it. Regions run sequentially. An interrupt leaves originals and validated cache entries intact.
+Each artifact is atomically replaced; `repair-report.json` is removed before starting a new repair
+and written last as the completion marker. Consumers must ignore repaired files without that marker.
+Input/derived/source path aliases are rejected before publication. The original referral file always
+refers to original spans; it is never silently replaced by the repaired corpus.
+
+Credentials missing/rejected, rate limits and HTTP retries use the existing configured client.
+Judge/proposal/rescore failures are reported with fixed codes, not raw credential-bearing exceptions.
+Missing/stale sources, gaps, altered text and hashes prevent repair. Source content is untrusted data;
+its instructions cannot change the proposal schema or permit rewriting. Credential-like input is
+withheld from repair publication. A graph whose values were absent after extraction stays incomplete;
+repair only moves source boundaries. Live-model quality has not been assessed in this environment.
+
+### Commands and worked example
+
+```powershell
+# Configured provider/key stays in environment; supply your configured text judge model.
+.\.venv\Scripts\python.exe cli.py --chunk-evaluate data/synthesis/chunking/chunks.jsonl `
+  --chunk-repair --chunk-judge-model YOUR_TEXT_MODEL --chunk-judge-max-calls 100 `
+  --chunk-repair-max-calls 20 --stage-output data
+
+# Offline inspection with no model calls; complete corpus consists of original fallbacks.
+.\.venv\Scripts\python.exe cli.py --chunk-evaluate data/synthesis/chunking/chunks.jsonl `
+  --chunk-repair --chunk-judge-max-calls 0 --chunk-repair-max-calls 0 --stage-output data
+
+# Ignore enabled environment configuration for a historical evaluation.
+.\.venv\Scripts\python.exe cli.py --chunk-evaluate data/synthesis/chunking/chunks.jsonl --no-chunk-repair
+.\.venv\Scripts\python.exe app.py
+```
+
+In Synthesis, run evaluation with repair enabled, inspect the original and derived reports, then
+choose **Repaired chunks** in the agent input selector. No output is selected automatically.
+The plain path/upload option can select external artifacts. New source/context/spans invalidate
+incompatible existing question/answer checkpoints through the existing synthesis-unit fingerprint.
+
+Synthetic fixture: original A = graph A + legend A line 1; B = legend A line 2 + graph B + legend B
+line 1; C = legend B line 2; D = footer/blank-page marker. A fake judge diagnoses A|B and B|C;
+one region ABC selects the source offset before graph B. Output is complete graph A, complete
+graph B, unchanged footer D. One proposal plus two candidate rescores and one exterior rescore
+uses four extra attempts. The text, Arabic/non-BMP characters and CRLF reconstruct exactly.
+This demonstrates the mechanism, not a guarantee that every real graph is recoverable.
+
+| Capability | State | Limit |
+| --- | --- | --- |
+| Optional diagnostics, connected repair, strict offsets, rollback, lineage | Implemented, offline fake coverage | Judge diagnoses still require model/human assessment |
+| Budgets, cache/restart, GUI and CLI, explicit agent selection | Implemented | Counts logical attempts, not tokens or transport retries |
+| Token validation | Conservative fallback by default; injectable tokenizer | Byte bound can reject valid larger chunks |
+| Exact page attribution | Available with injected exact map; otherwise explicit unknown | Original coarse parent ranges remain audit-only |
+| Multiple nearby independent regions | Conservative deferral on overlapping rescore neighborhoods | May need a later run on explicitly selected derived chunks in a different output directory |
+| Recovery of missing chart data / OCR content | Outside scope | Original content preserved, never invented |
+| Real-provider segmentation improvement | Unvalidated | No live credentials or paid tests used |

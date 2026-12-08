@@ -301,3 +301,31 @@ def test_saved_qa_governance_review_and_final_corpus_offline(tmp_path):
     accepted = read_jsonl(tmp_path / "review/accepted.jsonl")
     assert export_corpus(accepted, tmp_path / "corpus")["exported"] == 1
     assert read_jsonl(tmp_path / "corpus/corpus.jsonl")[0]["output"] == qa[0]["answer"]
+
+
+
+def test_saved_chunk_referrals_are_scoped_to_document_and_context_invalidates_cache(tmp_path):
+    from corpus_pipeline.synthesis.runner import synthesize_chunks
+    base = saved_chunk()
+    base["provenance"].update(document_id="doc", char_start=0, char_end=len(SOURCE))
+    base["referral_chunk_ids"] = ["neighbor"]
+    neighbor = {"text": "Correct context in the same document.", "uuid": "neighbor",
+                "provenance": {"document_id": "doc", "unit_id": "neighbor", "char_start": len(SOURCE),
+                               "char_end": len(SOURCE) + 35}}
+    foreign = {**neighbor, "text": "FOREIGN DOCUMENT DO NOT USE", "provenance": {**neighbor["provenance"], "document_id": "other"}}
+    config = PipelineConfig(stage_output_dir=tmp_path)
+    fake = FakeGeneration()
+    assert synthesize_chunks([base, foreign, neighbor], config, adapter=fake, max_samples=1)["generated"] >= 1
+    base_prompts = [prompt for _, prompt in fake.calls if "Correct context" in prompt]
+    assert base_prompts and all("FOREIGN DOCUMENT" not in prompt for prompt in base_prompts)
+    fake.calls.clear()
+    synthesize_chunks([base, neighbor], config, adapter=fake, max_samples=1)
+    assert not fake.calls
+    neighbor["text"] = "A changed adjacent context for the repaired boundary."
+    synthesize_chunks([base, neighbor], config, adapter=fake, max_samples=1)
+    assert len(fake.calls) == 3
+    fake.calls.clear()
+    base["provenance"].update(unit_id="repaired-span", char_start=1)
+    base["text"] += " "
+    synthesize_chunks([base, neighbor], config, adapter=fake, max_samples=1)
+    assert len(fake.calls) == 3

@@ -683,3 +683,46 @@ def test_default_processor_output_remains_legacy_cleaned_text(tmp_path):
     result = process_file(source, config)
     assert Path(result["output_path"]).read_bytes() == b"word\r\nnext\r\n"
     assert "stage" not in result and "page_texts" not in result
+
+
+
+def test_chunk_repair_gui_forwards_limits_budget_and_has_explicit_agent_selection(tmp_path, monkeypatch):
+    from app import _run_llm_quality_evaluation, demo
+    from corpus_pipeline import benchmark
+    from corpus_pipeline.artifacts import write_jsonl
+    source = tmp_path / "chunks.jsonl"
+    write_jsonl(source, [{"text": "source"}])
+    captured = {}
+    def evaluate(path, output, **kwargs):
+        captured.update(kwargs)
+        return {"evaluation": {"judge_calls": 0}, "referred_chunks": str(output / "chunks-referred.jsonl"),
+                "referral_summary": {"chunks_with_referrals": 0},
+                "repair": {"accepted_regions": 0, "unresolved_regions": 1, "additional_calls": 0,
+                           "outputs": {"chunks": str(output / "chunks-repaired.jsonl"),
+                                       "report": str(output / "repair-report.json"),
+                                       "evaluation": str(output / "evaluation-repaired.json")}}}
+    monkeypatch.setattr(benchmark, "evaluate_chunks", evaluate)
+    report, status, paths = _run_llm_quality_evaluation(
+        "chunks", str(source), str(tmp_path / "out"), "openai", "", "", "judge", 0, True, 8, 1234, 567)
+    assert report and "Repair accepted 0" in status and len(paths) == 5
+    assert captured["repair_enabled"] and captured["repair_max_calls"] == 8
+    assert captured["max_chunk_chars"] == 1234 and captured["max_chunk_tokens"] == 567
+    choices = [c["props"]["choices"] for c in demo.config["components"]
+               if c.get("props", {}).get("label") == "Choose the chunks supplied to the agents"]
+    assert choices and "Repaired chunks" in str(choices)
+    assert not any("chunks-repaired" in str(component.get("props", {}).get("value", ""))
+                   for component in demo.config["components"] if component.get("type") == "textbox")
+    assert _run_llm_quality_evaluation("chunks", str(source), "", "", "", "", "", 0, True, 1.5)[0] is None
+
+
+def test_chunk_repair_gui_withholds_provider_errors(tmp_path, monkeypatch):
+    from app import _run_llm_quality_evaluation
+    from corpus_pipeline import benchmark
+    source = tmp_path / "chunks.jsonl"
+    source.write_text('{}', encoding="utf-8")
+    def fail(*args, **kwargs):
+        raise RuntimeError("opaque-private-key")
+    monkeypatch.setattr(benchmark, "evaluate_chunks", fail)
+    _, status, outputs = _run_llm_quality_evaluation(
+        "chunks", str(source), str(tmp_path), "openai", "opaque-private-key", "", "judge", 0, True)
+    assert "opaque-private-key" not in status and outputs == []

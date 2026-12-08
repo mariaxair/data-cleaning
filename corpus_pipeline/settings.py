@@ -80,6 +80,8 @@ class TrainingSettings:
         "METADATA_NEURAL_MODEL", "mirth/chonky_modernbert_base_1"))
     metadata_neural_device: str = field(default_factory=lambda: os.getenv("METADATA_NEURAL_DEVICE", "cpu"))
     metadata_neural_min_chars: int = field(default_factory=lambda: int(os.getenv("METADATA_NEURAL_MIN_CHARS", "10")))
+    chunk_repair_enabled: bool = field(default_factory=lambda: env_bool("CHUNK_REPAIR_ENABLED"))
+    chunk_repair_max_calls: int = field(default_factory=lambda: int(os.getenv("CHUNK_REPAIR_MAX_CALLS", "20")))
     metadata_semantic_threshold: float = field(default_factory=lambda: float(os.getenv("METADATA_SEMANTIC_THRESHOLD", "0.8")))
     metadata_chunk_tokens: int = field(default_factory=lambda: int(os.getenv("METADATA_CHUNK_TOKENS", "2048")))
     metadata_similarity_window: int = field(default_factory=lambda: int(os.getenv("METADATA_SIMILARITY_WINDOW", "3")))
@@ -114,6 +116,11 @@ class TrainingSettings:
                                                 self.metadata_match_margin, self.metadata_min_confidence,
                                                 self.metadata_eval_min_precision, self.metadata_eval_min_recall)):
             raise ValueError("Metadata thresholds must be between 0 and 1.")
+
+    def validate_chunk_repair(self) -> None:
+        """Validate opt-in chunk-boundary repair settings."""
+        if type(self.chunk_repair_max_calls) is not int or self.chunk_repair_max_calls < 0:
+            raise ValueError("CHUNK_REPAIR_MAX_CALLS cannot be negative.")
 
     def validate_training(self) -> None:
         """Reject unsafe cost controls and invalid threshold ordering."""

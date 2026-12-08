@@ -74,6 +74,48 @@ scores ≤ 4 (score 5 receives no referral). Each derived row preserves its orig
 duplicated: question/answer agents resolve those IDs against neighboring rows in the same JSONL
 when the derived file is selected as input, while retaining the original chunk text in QA provenance.
 
+### Optional semantic boundary repair
+
+In **Synthesis**, enable **Repair defective chunk boundaries after evaluation** and choose the
+additional call budget. The displayed character/token limits also apply to repair. Chonkie
+still performs the initial segmentation; the judge identifies defective boundaries without
+assuming Markdown heading levels. A referral or a low score alone never triggers a repair.
+
+```powershell
+.\.venv\Scripts\python.exe cli.py --chunk-evaluate data/synthesis/chunking/chunks.jsonl `
+  --chunk-repair --chunk-judge-model YOUR_TEXT_MODEL `
+  --chunk-judge-max-calls 100 --chunk-repair-max-calls 20 --stage-output data
+
+# Entirely offline: integrity reports and unchanged fallback chunks, no model calls.
+.\.venv\Scripts\python.exe cli.py --chunk-evaluate data/synthesis/chunking/chunks.jsonl `
+  --chunk-repair --chunk-judge-max-calls 0 --chunk-repair-max-calls 0 --stage-output data
+```
+
+Environment defaults: `CHUNK_REPAIR_ENABLED=false`, `CHUNK_REPAIR_MAX_CALLS=20`.
+`--no-chunk-repair` overrides the environment; repair flags require `--chunk-evaluate`.
+The initial judge budget is separate from the shared proposal/rescoring budget. A region
+reserves enough budget for its worst-case rescoring before any proposal; failures count,
+validated cache hits do not. Provider retries remain governed by the existing client.
+
+Files under `data/synthesis/chunking/`:
+
+- `chunks.jsonl`: untouched original chunks.
+- `evaluation.json`, `chunks-referred.jsonl`: original evaluation and original spans with references.
+- `chunks-repaired.jsonl`: complete derived corpus, mixing accepted repairs and original fallbacks.
+- `evaluation-repaired.json`, `repair-report.json`: score coverage, decisions, provenance and call counts.
+- `repair-cache/`: validated initial-judge, proposal and rescoring responses for restart.
+
+Choose **Original chunks**, **Chunks with referrals**, or **Repaired chunks** explicitly in the
+agent-input selector. Evaluation never changes that selection automatically. Custom paths/uploads
+remain available. Changed spans or referenced context invalidate incompatible generation checkpoints.
+
+Repair selects source offsets only: it cannot rewrite text, delete footers, restore missing chart
+values or fix OCR. Without an injected local tokenizer, UTF-8 byte length is a conservative token
+upper bound and may reject otherwise usable repairs. Pages become explicitly unknown when no exact
+page map exists. Large regions, ambiguous diagnoses, score regressions and insufficient budgets
+retain originals. `repair-report.json` is the completion marker; ignore derived artifacts without it.
+See [the engineering guide](docs/PIPELINE.md#semantic-chunk-boundary-repair) for checks and limits.
+
 ## Automatic themes across all domains
 
 The Synthesis tab now defaults to **Automatic themes · all domains**. The configured text model

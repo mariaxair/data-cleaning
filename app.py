@@ -135,6 +135,10 @@ STAGE_SETTINGS = {
         ("metadata_eval_min_recall", "float01", "Evaluation minimum recall"),
         ("metadata_eval_min_examples", "int", "Evaluation minimum examples"),
     ],
+    "chunk_repair": [
+        ("chunk_repair_enabled", "bool", "Repair defective chunk boundaries after evaluation"),
+        ("chunk_repair_max_calls", "nonnegative_int", "Additional repair / re-evaluation calls"),
+    ],
 }
 
 # The OCR tab exposes only settings used before Cleaning. The legacy extract
@@ -785,16 +789,32 @@ def _run_metadata_evaluation(reference_file: Any, stage_output: str,
 
 def _run_llm_quality_evaluation(target: str, input_path: str, stage_output: str,
                                 provider: str, key: str, base_url: str, model: str,
-                                max_calls: float | None) -> tuple[Any, str, list[str]]:
+                                max_calls: float | None, repair_enabled: bool = False,
+                                repair_max_calls: float | None = None,
+                                chunk_chars: float | None = None,
+                                chunk_tokens: float | None = None) -> tuple[Any, str, list[str]]:
     """Run an opt-in bounded LLM judge and keep its report outside production JSONL."""
     try:
         source = Path((input_path or "").strip()).expanduser()
         if not source.is_file():
             return None, f"Select an existing {target} JSONL file to evaluate.", []
-        if max_calls in (None, "") or int(max_calls) < 0:
+        if max_calls in (None, "") or int(max_calls) != float(max_calls) or int(max_calls) < 0:
             return None, "Judge call budget must be a non-negative integer.", []
         config = _runtime_config(provider, key, base_url, model, synthesis_model=model,
                                  stage_output=stage_output)
+        config.chunk_repair_enabled = bool(repair_enabled) if target == "chunks" else False
+        if repair_max_calls not in (None, ""):
+            if int(repair_max_calls) != float(repair_max_calls) or int(repair_max_calls) < 0:
+                return None, "Repair call budget must be a non-negative integer.", []
+            config.chunk_repair_max_calls = int(repair_max_calls)
+        if chunk_chars not in (None, ""):
+            config.metadata_chunk_chars = int(chunk_chars)
+        if chunk_tokens not in (None, ""):
+            config.metadata_chunk_tokens = int(chunk_tokens)
+        if target == "chunks" and config.chunk_repair_enabled:
+            config.validate_chunk_repair()
+            if config.metadata_chunk_chars < 1 or config.metadata_chunk_tokens < 1:
+                return None, "Chunk character and token limits must be positive integers.", []
         evaluators = {
             "chunks": "evaluate_chunk_quality",
             "metadata": "evaluate_metadata_quality",
@@ -810,23 +830,40 @@ def _run_llm_quality_evaluation(target: str, input_path: str, stage_output: str,
                   else output_root / "evaluation" / f"{target}-quality.json")
         kwargs = {"config": config, "judge_model": model, "max_calls": int(max_calls)}
         if target == "chunks":
-            result = evaluator(source, output, **kwargs)
-            referred_output = output.parent / "chunks-referred.jsonl"
-            referral_summary = benchmark.build_referred_chunks(source, result, referred_output)
+            repair_result = benchmark.evaluate_chunks(
+                source, output.parent, config=config, judge_model=model, judge_max_calls=int(max_calls),
+                repair_enabled=bool(repair_enabled), repair_max_calls=config.chunk_repair_max_calls,
+                max_chunk_chars=config.metadata_chunk_chars, max_chunk_tokens=config.metadata_chunk_tokens)
+            result = repair_result["evaluation"]
+            referred_output = Path(repair_result["referred_chunks"])
+            referral_summary = repair_result["referral_summary"]
             result["referred_chunks"] = referral_summary
+            if repair_result["repair"]:
+                result["repair"] = repair_result["repair"]
+                artifacts = [str(output), str(referred_output),
+                             repair_result["repair"]["outputs"]["chunks"],
+                             repair_result["repair"]["outputs"]["report"],
+                             repair_result["repair"]["outputs"]["evaluation"]]
+            else:
+                artifacts = [str(output), str(referred_output)]
         else:
             result = evaluator(source, output, **kwargs)
         status = (f"Evaluation complete: {result.get('judged_records', result.get('judged_chunks', 0))} judged, "
                   f"{result.get('flagged_records', result.get('flagged_chunks', 0))} flagged, "
                   f"{result.get('judge_calls', 0)} judge calls. LLM scores are triage signals.")
-        artifacts = [str(output)]
+        if target != "chunks":
+            artifacts = [str(output)]
         if target == "chunks":
-            artifacts.append(str(referred_output))
             status += (f" Derived chunks with referrals: {referral_summary['chunks_with_referrals']}; "
                        "source chunks JSONL remains unchanged.")
+            if repair_result["repair"]:
+                repair = repair_result["repair"]
+                status += (f" Repair accepted {repair['accepted_regions']} regions; "
+                           f"{repair['unresolved_regions']} unresolved, "
+                           f"{repair['additional_calls']} additional calls.")
         return result, status, artifacts
-    except STAGE_ERRORS as exc:
-        return None, f"{target.title()} quality evaluation failed: {exc}", []
+    except STAGE_ERRORS:
+        return None, f"{target.title()} quality evaluation failed; check input paths, limits, provider and judge model. Provider error details are withheld.", []
 
 
 def _load_benchmarks(
@@ -1176,9 +1213,19 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                     chunk_judge_budget = gr.Number(label="Judge call budget (0 = deterministic only)", value=100,
                                                    minimum=0, precision=0)
                     chunk_evaluate = gr.Button("Evaluate chunk quality")
+                chunk_repair_enabled = gr.Checkbox(
+                    label="Repair defective chunk boundaries after evaluation",
+                    value=_DEFAULTS.chunk_repair_enabled)
+                chunk_repair_budget = gr.Number(
+                    label="Additional repair / re-evaluation call budget",
+                    value=_DEFAULTS.chunk_repair_max_calls, minimum=0, precision=0,
+                    interactive=_DEFAULTS.chunk_repair_enabled)
+                chunk_repair_enabled.change(
+                    lambda enabled: gr.update(interactive=bool(enabled)),
+                    inputs=[chunk_repair_enabled], outputs=[chunk_repair_budget])
                 chunk_eval_status = gr.Textbox(label="Chunk evaluation status", interactive=False)
                 chunk_eval_summary = gr.JSON(label="Chunk quality report")
-                chunk_eval_downloads = gr.File(label="Evaluation report and derived referred chunks", file_count="multiple")
+                chunk_eval_downloads = gr.File(label="Evaluation, referrals, and optional repair artifacts", file_count="multiple")
                 chunk_status = gr.Textbox(label="Chunking status", interactive=False)
                 chunk_summary = gr.JSON(label="Chunking plan / summary")
                 chunk_downloads = gr.File(label="Chunking artifacts", file_count="multiple")
@@ -1217,7 +1264,11 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                     meta_eval_summary = gr.JSON(label="Annotation comparison results")
 
             with gr.Accordion("3–4. Question and answer generation", open=True):
-                gr.Markdown("The agents consume saved chunks. After chunk evaluation, you can select the returned `chunks-referred.jsonl`; it keeps source text unchanged and adds judge-selected neighboring context. The raw `chunks.jsonl` remains available.")
+                gr.Markdown("Select the original chunks, a referral-only file, or an accepted `chunks-repaired.jsonl` explicitly. No output is selected automatically; QA checkpoints follow the exact chunk text and provenance.")
+                synth_artifact_choice = gr.Dropdown(
+                    label="Choose the chunks supplied to the agents",
+                    choices=["Original chunks", "Chunks with referrals", "Repaired chunks", "Custom path / upload"],
+                    value="Original chunks")
                 with gr.Row():
                     with gr.Column(scale=1):
                         synth_uploads = gr.File(label="Upload saved chunks JSONL", file_count="multiple", type="filepath",
@@ -1233,6 +1284,16 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                         questions_only_state = gr.State(True)
                         question_run = gr.Button("3. Generate questions")
                         synth_run = gr.Button("4. Generate answers (reuse saved questions)", variant="primary")
+                def _choose_chunk_artifact(choice, root):
+                    names = {"Original chunks": "chunks.jsonl", "Chunks with referrals": "chunks-referred.jsonl",
+                             "Repaired chunks": "chunks-repaired.jsonl"}
+                    if choice not in names:
+                        return gr.update(), gr.update()
+                    path = Path((root or "").strip() or "data") / "synthesis" / "chunking" / names[choice]
+                    return str(path), None
+
+                synth_artifact_choice.change(_choose_chunk_artifact, inputs=[synth_artifact_choice, stage_output],
+                                             outputs=[synth_folder, synth_uploads])
                 synth_status = gr.Textbox(label="Generation status", interactive=False)
                 synth_summary = gr.JSON(label="Generation run details")
                 synth_downloads = gr.File(label="Generation artifacts", file_count="multiple")
@@ -1372,9 +1433,12 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                 *meta_advanced, *generation_controls],
         outputs=[meta_summary, meta_status, meta_fields, meta_queue, meta_downloads])
     chunk_evaluate.click(
-        lambda path, root, provider, key, base_url, model, budget:
-            _run_llm_quality_evaluation("chunks", path, root, provider, key, base_url, model, budget),
-        inputs=[chunk_eval_path, stage_output, gen_provider, gen_api_key, gen_base_url, gen_model, chunk_judge_budget],
+        lambda path, root, provider, key, base_url, model, budget, repair, repair_budget, chars, tokens:
+            _run_llm_quality_evaluation("chunks", path, root, provider, key, base_url, model,
+                                        budget, repair, repair_budget, chars, tokens),
+        inputs=[chunk_eval_path, stage_output, gen_provider, gen_api_key, gen_base_url, gen_model,
+                chunk_judge_budget, chunk_repair_enabled, chunk_repair_budget,
+                meta_chunking_controls[2], meta_chunking_controls[1]],
         outputs=[chunk_eval_summary, chunk_eval_status, chunk_eval_downloads])
     meta_run.click(
         _run_synthesis_metadata,

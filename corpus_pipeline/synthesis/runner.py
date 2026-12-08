@@ -272,14 +272,14 @@ def synthesize_chunks(records: list[dict], config: PipelineConfig, *, questions_
         chunk_id = provenance.get("unit_id") or item.get("uuid", "")
         doc_id = provenance.get("document_id") or item.get("source", f"row-{index}")
         if chunk_id:
-            records_by_id.setdefault(chunk_id, item)
+            records_by_id.setdefault((doc_id, chunk_id), item)
         rows_by_doc.setdefault(doc_id, []).append((index, chunk_id, item))
-    for group in rows_by_doc.values():
+    for doc_id, group in rows_by_doc.items():
         group.sort(key=lambda entry: (entry[2].get("provenance", {}).get("char_start", -1),
                                       entry[2].get("provenance", {}).get("char_end", -1)))
         for index, (_, chunk_id, _) in enumerate(group):
             if chunk_id:
-                adjacent_ids_by_id[chunk_id] = {candidate for candidate in (
+                adjacent_ids_by_id[(doc_id, chunk_id)] = {candidate for candidate in (
                     group[index - 1][1] if index else "",
                     group[index + 1][1] if index + 1 < len(group) else "") if candidate}
     templates = prompt_templates(general=True)
@@ -309,14 +309,15 @@ def synthesize_chunks(records: list[dict], config: PipelineConfig, *, questions_
                  ("document_type" not in row and bool(row.get("law_number"))))
         original_text = row["text"]
         current_id = provenance.get("unit_id") or row.get("uuid", "")
+        current_doc = provenance.get("document_id") or row.get("source", f"row-{index}")
         requested_ids = row.get("referral_chunk_ids", [])
         if not isinstance(requested_ids, list):
             requested_ids = []
         referral_ids = list(dict.fromkeys(
             item for item in requested_ids
-            if isinstance(item, str) and item in adjacent_ids_by_id.get(current_id, set())
-            and item in records_by_id))
-        referral_chunks = [(chunk_id, records_by_id[chunk_id]) for chunk_id in referral_ids]
+            if isinstance(item, str) and item in adjacent_ids_by_id.get((current_doc, current_id), set())
+            and (current_doc, item) in records_by_id))
+        referral_chunks = [(chunk_id, records_by_id[(current_doc, chunk_id)]) for chunk_id in referral_ids]
         generation_text = original_text
         if referral_chunks:
             context = "\n\n".join(f"[Referenced adjacent chunk {chunk_id}]\n{item.get('text', '')}"

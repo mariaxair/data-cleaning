@@ -31,6 +31,10 @@ def main() -> int:
                         help="Explicit text model for quality judging (defaults to SYNTHESIS_MODEL)")
     parser.add_argument("--chunk-judge-max-calls", "--quality-judge-max-calls", dest="chunk_judge_max_calls",
                         type=int, default=100, help="Maximum LLM judge calls per evaluation (0 disables judging)")
+    parser.add_argument("--chunk-repair", action=argparse.BooleanOptionalAction, default=None,
+                        help="Repair explicitly defective boundaries after chunk evaluation (default: config)")
+    parser.add_argument("--chunk-repair-max-calls", type=int,
+                        help="Additional shared proposal/rescoring call budget (default: config, 20)")
     parser.add_argument("--metadata-quality-evaluate", type=Path,
                         help="Judge saved metadata observations and evidence in a documents.jsonl")
     parser.add_argument("--qa-quality-evaluate", type=Path,
@@ -57,6 +61,10 @@ def main() -> int:
     parser.add_argument("--compare-benchmarks", action="store_true",
                         help="Compare saved benchmark history and exit")
     args = parser.parse_args()
+    if (args.chunk_repair is not None or args.chunk_repair_max_calls is not None) and not args.chunk_evaluate:
+        parser.error("Chunk repair settings require --chunk-evaluate.")
+    if args.chunk_repair_max_calls is not None and args.chunk_repair_max_calls < 0:
+        parser.error("--chunk-repair-max-calls must be non-negative.")
     evaluation_targets = [args.chunk_evaluate, args.metadata_evaluate, args.metadata_quality_evaluate,
                           args.qa_quality_evaluate, args.review_quality_evaluate]
     if sum(value is not None for value in evaluation_targets) > 1:
@@ -104,12 +112,20 @@ def main() -> int:
         logger.info("metadata evaluation " + json.dumps(result))
         return 0
     if args.chunk_evaluate:
-        from corpus_pipeline.benchmark import evaluate_chunk_quality
+        from corpus_pipeline.benchmark import evaluate_chunk_quality, evaluate_chunks
         judge_model = args.chunk_judge_model if args.chunk_judge_model is not None else config.synthesis_model
+        repair = config.chunk_repair_enabled if args.chunk_repair is None else args.chunk_repair
         try:
-            result = evaluate_chunk_quality(
-                args.chunk_evaluate, config.stage_output_dir / "synthesis" / "chunking" / "evaluation.json",
-                config=config, judge_model=judge_model, max_calls=args.chunk_judge_max_calls)
+            if repair:
+                run = evaluate_chunks(
+                    args.chunk_evaluate, config.stage_output_dir / "synthesis" / "chunking",
+                    config=config, judge_model=judge_model, judge_max_calls=args.chunk_judge_max_calls,
+                    repair_enabled=True, repair_max_calls=args.chunk_repair_max_calls)
+                result = {**run["evaluation"], "repair": run["repair"]}
+            else:
+                result = evaluate_chunk_quality(
+                    args.chunk_evaluate, config.stage_output_dir / "synthesis" / "chunking" / "evaluation.json",
+                    config=config, judge_model=judge_model, max_calls=args.chunk_judge_max_calls)
         except (ValueError, RuntimeError, OSError, KeyError, TypeError):
             parser.error("Chunk evaluation failed; provide a valid chunk JSONL, compatible provider credentials, and an explicit judge model.")
         logger.info("chunk evaluation " + json.dumps({key: value for key, value in result.items() if key != "results"}))
