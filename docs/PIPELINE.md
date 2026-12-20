@@ -111,10 +111,12 @@ their output roots differ from the new GUI defaults as documented above.
 
 All operational runtime settings are exposed through existing Gradio tabs and collapsed panels.
 `METADATA_SEMANTIC_ENABLED` is **Use Chonkie semantic chunking**; `METADATA_EMBEDDING_MODEL` is an
-editable preset dropdown accepting model IDs or a local directory. Disabled semantic mode disables
-that selector without erasing its value. Dry run never initializes embeddings. The selector does
-not install packages or download models just by changing a choice; explicit non-dry execution may
-load the chosen model. Existing optional-dependency limitations and fallback behavior still apply.
+editable preset dropdown accepting `ollama://` local-model identifiers, other Chonkie-compatible
+model IDs, or a local directory. The default is the local Ollama embedder `ollama://qllama/bge-m3`.
+Disabled semantic mode disables that selector without erasing its value. Dry run never initializes
+embeddings. The selector does not install packages or download models just by changing a choice;
+explicit non-dry execution may load the chosen model. Existing optional-dependency limitations and
+fallback behavior still apply.
 
 Checkboxes handle boolean switches, dropdowns handle finite choices, numeric controls handle budgets/
 thresholds, and text fields handle paths and custom model IDs. Advanced controls use a compact
@@ -316,12 +318,13 @@ provider/key/base URL/timeout/retry conventions apply. GUI overrides stay in mem
 | `METADATA_MAX_TOKENS` | 4096 | Response token cap |
 | `METADATA_CHUNK_CHARS` | 6000 | Generic chunk/request character cap |
 | `METADATA_SEMANTIC_ENABLED` | false | Lazy optional semantic chunker |
-| `METADATA_EMBEDDING_MODEL` | empty | Explicit embedding identifier/local model |
+| `METADATA_CHUNK_LEGAL_DOCUMENTS` | false | Use the selected general chunker on recognized legal documents instead of preserving detected article spans |
+| `METADATA_EMBEDDING_MODEL` | `ollama://qllama/bge-m3` | Local Ollama embedder by default; other Chonkie-compatible IDs/local paths also accepted |
 | `METADATA_SEMANTIC_THRESHOLD` | 0.8 | Uncalibrated Chonkie threshold |
 | `METADATA_CHUNK_TOKENS` | 2048 | Semantic token cap / fallback byte-estimate budget |
 | `METADATA_SIMILARITY_WINDOW` | 3 | Neighbouring-sentence window |
 | `METADATA_SKIP_WINDOW` | 0 | Only 0 accepted: no noncontiguous merges |
-| `METADATA_DELIMITERS` | `[". ","! ","? ","؟","؛","\n"]` | JSON delimiter array |
+| `METADATA_DELIMITERS` | `[". ","! ","? ","؟","؛","\\n\\n"]` | JSON array; blank lines avoid splitting every table row |
 | `METADATA_INCLUDE_DELIM` | prev | Retain delimiters on prev/next side |
 | `METADATA_MATCH_THRESHOLD` | 0.95 | Label/description match threshold |
 | `METADATA_MATCH_MARGIN` | 0.1 | Required lead over another plausible field |

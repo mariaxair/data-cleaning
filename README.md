@@ -31,17 +31,20 @@ validated request caches and count each content-identical document once per regi
 Semantic and neural chunking are optional: install `requirements-semantic.txt` only if needed.
 Choose the strategy in the Synthesis → Chunking UI, or set `METADATA_CHUNKER=recursive|semantic|neural`.
 The optional requirements include `accelerate`, required by the current Transformers `device_map` loading path.
-Semantic mode uses an explicitly selected `METADATA_EMBEDDING_MODEL`; neural mode defaults to
+Semantic mode defaults to the local multilingual model `qllama/bge-m3` through Ollama
+(`METADATA_EMBEDDING_MODEL=ollama://qllama/bge-m3`). Pull the model with `ollama pull qllama/bge-m3`,
+keep `ollama serve` running, and set `OLLAMA_HOST` only if it is not on `http://localhost:11434`.
+Other Chonkie-compatible embedding IDs or local paths remain selectable. Neural mode defaults to
 `METADATA_NEURAL_MODEL=mirth/chonky_modernbert_base_1`, `METADATA_NEURAL_DEVICE=cpu`, and
 `METADATA_NEURAL_MIN_CHARS=10`. In Chonkie 1.7.0, NeuralChunker currently supports only
 `mirth/chonky_distilbert_base_uncased_1`, `mirth/chonky_modernbert_base_1`, and
-`mirth/chonky_modernbert_large_1`; third-party model IDs are rejected. Chonkie **1.7.0** is pinned and its public constructors were checked. On this Windows/Python 3.15
-environment installation is currently blocked: `chonkie-core 0.10.2` has no compatible binary wheel,
-and its source build uses PyO3 0.27.2, which supports Python only through 3.14. Updating Chonkie alone
-does not resolve that native dependency. Keep the existing venv; the deterministic fallback works.
-The optional real Chonkie import/offset tests run when a compatible installation exists;
-they skip if Chonkie is absent and fail if an installed package cannot import. Offline fake adapters
-cover failure handling and exact reconstruction. No model weights are downloaded by tests.
+`mirth/chonky_modernbert_large_1`; third-party model IDs are rejected. Chonkie **1.7.0** and
+`chonkie-core 0.10.2` are installed and import successfully in this Python 3.15 venv; its public
+constructors were checked. If another environment cannot install the optional native core, keep the
+deterministic fallback selected. The optional real Chonkie import/offset tests run when a compatible
+installation exists; they skip if Chonkie is absent and fail if an installed package cannot import.
+Offline fake adapters cover failure handling and exact reconstruction. No model weights are
+downloaded by tests.
 Real embeddings and Arabic/French boundary quality have **not** been benchmarked here.
 The default paragraph fallback preserves exact text and reports degraded mode explicitly.
 Legal boundaries always take priority. Skip-window merging is rejected.
@@ -53,18 +56,28 @@ neighbor referrals, see the [Chonkie chunking README](docs/CHONKIE_README.md).
 
 ### Chunk quality evaluation
 
-After creating chunks, run the optional LLM-judge benchmark from this directory:
+After creating chunks, run the chunk-quality benchmark from this directory. The default judge is
+offline and needs no API key:
+
+```powershell
+.\.venv\Scripts\python.exe cli.py --chunk-evaluate data/synthesis/chunking/chunks.jsonl
+```
+
+The offline judge scores structural signals (reference-like openings, connector endings, table
+fragments, headings, short/open chunks) and proposes adjacent referrals deterministically. It is
+fast enough for a small VM, but it cannot assess factual quality or deep semantics. To use the
+optional LLM judge instead, select `llm` and provide a text model:
 
 ```powershell
 .\.venv\Scripts\python.exe cli.py --chunk-evaluate data/synthesis/chunking/chunks.jsonl `
-  --chunk-judge-model YOUR_TEXT_MODEL --chunk-judge-max-calls 100
+  --chunk-judge-mode llm --chunk-judge-model YOUR_TEXT_MODEL --chunk-judge-max-calls 100
 ```
 
-The judge uses the configured OpenAI-compatible provider/key and scores coherence, completeness,
+The LLM judge uses the configured OpenAI-compatible provider/key and scores coherence, completeness,
 and whether each chunk can stand alone. The report is written to
 `data/synthesis/chunking/evaluation.json`; low scores and deterministic size/source-offset problems
 are flagged. Increase the call budget to cover more chunks, or set it to `0` for integrity/size
-checks only. This is a triage signal, not ground truth; the source file must still be available at
+checks only. Scores are triage signals, not ground truth; the source file must still be available at
 its saved provenance path for exact offset checks.
 
 When evaluation is run in the GUI, it also creates and exposes `chunks-referred.jsonl`. The judge
@@ -76,10 +89,12 @@ when the derived file is selected as input, while retaining the original chunk t
 
 ### Optional semantic boundary repair
 
-In **Synthesis**, enable **Repair defective chunk boundaries after evaluation** and choose the
-additional call budget. The displayed character/token limits also apply to repair. Chonkie
-still performs the initial segmentation; the judge identifies defective boundaries without
-assuming Markdown heading levels. A referral or a low score alone never triggers a repair.
+In **Synthesis**, select **Judge mode: llm**, enable **Repair defective chunk boundaries after
+evaluation**, and choose the additional call budget. The displayed character/token limits also apply
+to repair. Chonkie still performs the initial segmentation; the judge identifies defective boundaries
+without assuming Markdown heading levels. A referral or a low score alone never triggers a repair.
+The offline heuristic judge does not produce boundary assessments, so repair is skipped when it is
+selected.
 
 ```powershell
 .\.venv\Scripts\python.exe cli.py --chunk-evaluate data/synthesis/chunking/chunks.jsonl `
@@ -91,8 +106,9 @@ assuming Markdown heading levels. A referral or a low score alone never triggers
   --chunk-repair --chunk-judge-max-calls 0 --chunk-repair-max-calls 0 --stage-output data
 ```
 
-Environment defaults: `CHUNK_REPAIR_ENABLED=false`, `CHUNK_REPAIR_MAX_CALLS=20`.
-`--no-chunk-repair` overrides the environment; repair flags require `--chunk-evaluate`.
+Environment defaults: `CHUNK_JUDGE_MODE=heuristic`, `CHUNK_REPAIR_ENABLED=false`,
+`CHUNK_REPAIR_MAX_CALLS=20`. `--no-chunk-repair` overrides the environment; repair flags require
+`--chunk-evaluate`.
 The initial judge budget is separate from the shared proposal/rescoring budget. A region
 reserves enough budget for its worst-case rescoring before any proposal; failures count,
 validated cache hits do not. Provider retries remain governed by the existing client.
@@ -246,10 +262,11 @@ environment commands or configuration-file edits are needed. Advanced controls s
 Edits override only the current session and are never written to `.env` or `config.py`.
 
 - **Metadata / Chunking:** select deterministic recursive, Chonkie SemanticChunker, or Chonkie
-  NeuralChunker. Semantic mode exposes its embedding and boundary parameters; neural mode exposes
-  model, device, and minimum chunk characters. Neural defaults to
-  `mirth/chonky_modernbert_base_1` on CPU. The first live run may download model weights. Disable
-  **Dry run** to run the selected chunker. Metadata API extraction has its own checkbox and model field.
+  NeuralChunker. Semantic mode defaults to the local `ollama://qllama/bge-m3` embedder and exposes
+  boundary parameters; neural mode exposes model, device, and minimum chunk characters. Neural
+  defaults to `mirth/chonky_modernbert_base_1` on CPU. The first live semantic run uses the running
+  Ollama server; neural runs may download model weights. Disable **Dry run** to run the selected
+  chunker. Metadata API extraction has its own checkbox and model field.
 - **OCR:** page markers/template, languages (including custom hints), routing
   thresholds, DPI, concurrency, retries, benchmark options, force reprocessing, optional OCR connection
   test are available. **Cleaning** contains the independent format and semantic switches,

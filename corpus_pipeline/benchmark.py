@@ -251,6 +251,110 @@ def evaluate_metadata(documents_path: Path, references_path: Path, output_path: 
     return summary
 
 
+_HEURISTIC_REFERENCE_START = re.compile(
+    r"^\s*(?:[-*\u2022]\s*)?(?:"
+    r"this|that|these|those|it|they|he|she|its|their|such|the former|the latter|"
+    r"the above|the following|however|therefore|thus|hence|meanwhile|moreover|"
+    r"ce|cet|cette|ces|il|elle|ils|elles|celui|celle|ceux|celles|"
+    r"le|la|les|lui|leur|leurs|son|sa|ses|y|en|toutefois|cependant|donc|ainsi|"
+    r"\u0647\u0630\u0627|\u0647\u0630\u0647|\u0630\u0644\u0643|\u062a\u0644\u0643|"
+    r"\u0647\u0624\u0644\u0627\u0621|\u0647\u0648|\u0647\u064a|\u0647\u0645|\u0647\u0646|"
+    r"\u0627\u0644\u0630\u064a|\u0627\u0644\u062a\u064a|\u0627\u0644\u0630\u064a\u0646|"
+    r"\u0627\u0644\u0644\u0627\u062a\u064a|\u0627\u0644\u0644\u0627\u0626\u064a|"
+    r"\u0643\u0645\u0627|\u0643\u0630\u0644\u0643|\u0644\u0630\u0644\u0643|\u0628\u0627\u0644\u062a\u0627\u0644\u064a|"
+    r"\u0647\u0646\u0627\u0643|\u0647\u0646\u0627|\u0648\u0647\u0630\u0627|\u0648\u0647\u0630\u0647|"
+    r"\u0648\u0630\u0644\u0643|\u0648\u062a\u0644\u0643"
+    r")\b",
+    re.IGNORECASE | re.UNICODE,
+)
+_HEURISTIC_CONNECTOR_END = re.compile(
+    r"(?:\b(?:et|ou|mais|donc|or|ni|car|puis|que|qui|dont|ou|"
+    r"and|or|but|so|because|which|that|who|while|if|then|"
+    r"\u0648|\u0623\u0648|\u062b\u0645|\u0644\u0643\u0646|\u0628\u0644|\u062d\u064a\u062b|"
+    r"\u0627\u0644\u062a\u064a|\u0627\u0644\u0630\u064a|\u0641\u064a|\u0645\u0646|"
+    r"\u0625\u0644\u0649|\u0639\u0644\u0649|\u0639\u0646|\u0645\u0639|\u0623\u0646|\u0625\u0646|"
+    r"\u0643\u0627\u0646|\u0643\u0627\u0646\u062a|\u0647\u0648|\u0647\u064a))[\s\u060c,]*$",
+    re.IGNORECASE | re.UNICODE,
+)
+_HEURISTIC_TERMINAL = (".", "!", "?", "\u061f", "\u06d4", "\u2026", "\u00bb", "\u201d", '"')
+_HEURISTIC_HEADING = re.compile(r"^\s*#{1,6}\s+\S")
+
+
+def heuristic_chunk_judge(
+    text: str,
+    *,
+    min_chunk_chars: int = 120,
+    previous_id: str = "",
+    next_id: str = "",
+) -> dict:
+    """Score one chunk from cheap structural signals; no model or network call.
+
+    This is deliberately conservative. It cannot judge factual quality or deep
+    semantics, and referral IDs are only suggestions that the existing
+    adjacency validation still checks.
+    """
+    stripped = text.strip()
+    if _HEURISTIC_HEADING.match(text):
+        return {
+            "coherence": 5, "completeness": 5, "standalone": 5,
+            "issues": [], "rationale": "Markdown heading; treated as a complete structural chunk.",
+            "mean_score": 5.0, "referral_chunk_ids": [], "method": "heuristic",
+        }
+
+    coherence = completeness = standalone = 5
+    flags: list[str] = []
+    reference_start = bool(_HEURISTIC_REFERENCE_START.match(text))
+    connector_end = bool(_HEURISTIC_CONNECTOR_END.search(stripped))
+    table_fragment = text.count("|") >= 2 and sum(char.isdigit() for char in text) >= 2
+    tail = stripped.rstrip("\"'\u201d\u00bb)]} \t\r\n")
+    terminal = tail.endswith(_HEURISTIC_TERMINAL)
+    short = len(stripped) < min_chunk_chars
+
+    if short:
+        completeness = min(completeness, 4)
+        standalone = min(standalone, 3)
+        flags.append("short")
+    if reference_start:
+        standalone = min(standalone, 2)
+        flags.append("reference_start")
+    if table_fragment:
+        coherence = min(coherence, 3)
+        standalone = min(standalone, 2)
+        flags.append("table_fragment")
+    if not terminal:
+        completeness = min(completeness, 3)
+        standalone = min(standalone, 3)
+        flags.append("open_ending")
+    if connector_end:
+        completeness = min(completeness, 2)
+        standalone = min(standalone, 2)
+        flags.append("connector_ending")
+    if len(stripped.split()) < 5 and not table_fragment:
+        standalone = min(standalone, 3)
+        flags.append("few_words")
+
+    referrals: list[str] = []
+    if standalone <= 4:
+        if previous_id and (reference_start or table_fragment):
+            referrals.append(previous_id)
+        if next_id and (connector_end or (not terminal and short)):
+            referrals.append(next_id)
+        if standalone <= 2 and not referrals:
+            fallback = previous_id or next_id
+            if fallback:
+                referrals.append(fallback)
+    referrals = list(dict.fromkeys(referrals))
+    scores = {"coherence": coherence, "completeness": completeness, "standalone": standalone}
+    rationale = ("Offline structural heuristic: " + ", ".join(flags)
+                 if flags else "Offline structural heuristic: no risk signals.")
+    return {
+        **scores, "issues": [f"heuristic_{flag}" for flag in flags],
+        "rationale": rationale[:300],
+        "mean_score": round(sum(scores.values()) / 3, 2),
+        "referral_chunk_ids": referrals, "method": "heuristic",
+    }
+
+
 def _chunk_judge_template(boundary_diagnostics: bool = False) -> str:
     """Use the same judge and rubric for original and candidate chunks."""
     judge_prompt = (
@@ -286,20 +390,26 @@ def _chunk_judge_template(boundary_diagnostics: bool = False) -> str:
 def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None, config=None,
                            judge_model: str = "", max_calls: int = 100,
                            min_chunk_chars: int = 120, max_chunk_chars: int = 6000,
-                           max_judge_chars: int = 12000, boundary_diagnostics: bool = False) -> dict:
+                           max_judge_chars: int = 12000, boundary_diagnostics: bool = False,
+                           judge_mode: str = "llm") -> dict:
     """Score chunk coherence with an optional LLM judge plus source/size checks.
 
     The judge is opt-in: callers must inject an adapter or provide a config and
     explicit judge model. Deterministic integrity checks run for every chunk.
+    ``judge_mode="heuristic"`` scores every chunk locally from structural
+    signals and never creates or calls an LLM adapter; ``max_calls=0`` still
+    disables judging entirely.
     """
     from dataclasses import replace
 
     from .artifacts import read_jsonl, write_json
 
+    if judge_mode not in {"llm", "heuristic"}:
+        raise ValueError("Chunk judge mode must be 'llm' or 'heuristic'.")
     if max_calls < 0 or min_chunk_chars < 0 or max_chunk_chars < 1 or max_judge_chars < 1:
         raise ValueError("Chunk evaluation budgets and size limits are invalid.")
     rows = read_jsonl(chunks_path)
-    if adapter is None and max_calls > 0 and rows:
+    if judge_mode == "llm" and adapter is None and max_calls > 0 and rows:
         if config is None or not judge_model.strip():
             raise ValueError("Provide an explicit judge model and config, or inject a judge adapter.")
         from .synthesis.client import CompatibleGenerationAdapter
@@ -344,7 +454,10 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
     assessment_warnings = 0
     document_integrity = []
     calls = 0
-    if max_calls and len(rows) > max_calls:
+    if judge_mode == "heuristic":
+        # Local scoring is cheap, so do not sample: every chunk gets scores and referrals.
+        judge_targets = set(range(len(rows)))
+    elif max_calls and len(rows) > max_calls:
         judge_targets = {round(index * (len(rows) - 1) / max(1, max_calls - 1)) for index in range(max_calls)}
     else:
         judge_targets = set(range(len(rows)))
@@ -391,15 +504,35 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
                 issues.append("invalid_source_offsets")
             judge = None
             judge_error = None
+            previous_row = group[index - 1] if index else {}
+            next_row = group[index + 1] if index + 1 < len(group) else {}
+            previous_id = previous_row.get("provenance", {}).get("unit_id") or previous_row.get("uuid", "")
+            next_id = next_row.get("provenance", {}).get("unit_id") or next_row.get("uuid", "")
+            allowed_referrals = {item for item in (previous_id, next_id) if item}
             if max_calls == 0:
                 judge_error = "judge_disabled"
+            elif judge_mode == "heuristic":
+                if not text.strip():
+                    judge_error = "empty_chunk"
+                else:
+                    response = heuristic_chunk_judge(
+                        text, min_chunk_chars=min_chunk_chars,
+                        previous_id=previous_id, next_id=next_id)
+                    scores = {key: response[key] for key in ("coherence", "completeness", "standalone")}
+                    referrals = list(dict.fromkeys(
+                        item for item in response.get("referral_chunk_ids", []) if item in allowed_referrals))
+                    if scores["standalone"] > 4:
+                        referrals = []
+                    judge = {**scores, "issues": [safe_text(item)[:160] for item in response["issues"][:10]],
+                             "rationale": safe_text(response.get("rationale", ""))[:300],
+                             "mean_score": round(sum(scores.values()) / 3, 2),
+                             "referral_chunk_ids": referrals, "method": "heuristic"}
+                    if min(scores.values()) <= 2:
+                        issues.append("low_heuristic_judge_score")
+                    issues.extend(f"judge:{safe_text(item)[:160]}" for item in response["issues"][:10])
             elif row["_evaluation_index"] not in judge_targets:
                 judge_error = "judge_call_budget_exhausted" if calls >= max_calls else "not_sampled_by_budget"
             elif calls < max_calls and len(text) <= max_judge_chars and text.strip():
-                previous_row = group[index - 1] if index else {}
-                next_row = group[index + 1] if index + 1 < len(group) else {}
-                previous_id = previous_row.get("provenance", {}).get("unit_id") or previous_row.get("uuid", "")
-                next_id = next_row.get("provenance", {}).get("unit_id") or next_row.get("uuid", "")
                 previous = previous_row.get("text", "")[-1500:]
                 following = next_row.get("text", "")[:1500]
                 prompt = judge_prompt.format(previous_id=previous_id or "none", previous=safe_text(previous),
@@ -422,7 +555,6 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
                                  all(isinstance(item, str) for item in response.get("referral_chunk_ids", [])))
                         if not valid:
                             raise ValueError
-                        allowed_referrals = {item for item in (previous_id, next_id) if item}
                         referrals = list(dict.fromkeys(
                             item for item in response.get("referral_chunk_ids", []) if item in allowed_referrals))
                         if scores["standalone"] > 4:
@@ -465,6 +597,7 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
     average = lambda key: round(sum(row["judge"][key] for row in judged) / len(judged), 3) if judged else None
     summary = {"schema_version": "1.0", "chunks_path": str(chunks_path), "chunks": len(rows),
                "documents": len(groups), "judged_chunks": len(judged), "judge_calls": calls,
+               "judge_mode": judge_mode,
                "flagged_chunks": len(flagged), "source_reconstruction_checked": sum(
                    row["reconstruction_exact"] is not None for row in results),
                "source_reconstruction_failures": sum(row["reconstruction_exact"] is False for row in results),
@@ -472,7 +605,9 @@ def evaluate_chunk_quality(chunks_path: Path, output_path: Path, *, adapter=None
                "documents_with_reconstruction_failures": sum(not row["reconstruction_exact"] for row in document_integrity),
                "mean_scores": {key: average(key) for key in ("coherence", "completeness", "standalone", "mean_score")},
                 "document_integrity": document_integrity, "results": results,
-                "note": "LLM scores are triage signals, not ground truth. Review flagged cases and validate settings on representative data."}
+                "note": ("Offline heuristic scores are structural triage signals, not ground truth. Review flagged cases "
+                         "and validate settings on representative data." if judge_mode == "heuristic" else
+                         "LLM scores are triage signals, not ground truth. Review flagged cases and validate settings on representative data.")}
     if boundary_diagnostics:
         summary["boundary_diagnostics"] = True
         summary["boundary_assessment_warnings"] = assessment_warnings
@@ -551,12 +686,24 @@ def evaluate_chunks(
     max_judge_chars: int = 12000,
     max_chunk_chars: int | None = None,
     max_chunk_tokens: int | None = None,
+    judge_mode: str | None = None,
 ) -> dict:
     """Shared GUI/CLI orchestration for evaluation, referrals, and opt-in repair."""
     from dataclasses import replace
 
+    if judge_mode is None:
+        # An injected adapter always means the caller asked for LLM judging.
+        judge_mode = "llm" if adapter is not None else str(
+            getattr(config, "chunk_judge_mode", "heuristic"))
+    if judge_mode not in {"llm", "heuristic"}:
+        raise ValueError("Chunk judge mode must be 'llm' or 'heuristic'.")
     if repair_enabled is None:
         repair_enabled = bool(getattr(config, "chunk_repair_enabled", False))
+    repair_skipped = None
+    if repair_enabled and judge_mode == "heuristic":
+        # Boundary repair depends on LLM boundary assessments; never pretend it ran.
+        # Keep the request until after output alias checks, then skip the repair itself.
+        repair_skipped = "heuristic_judge_has_no_boundary_assessments"
     if repair_max_calls is None:
         repair_max_calls = int(getattr(config, "chunk_repair_max_calls", 20))
     if repair_enabled and (type(repair_max_calls) is not int or repair_max_calls < 0):
@@ -586,6 +733,8 @@ def evaluate_chunks(
         raise ValueError("Evaluation outputs must not alias chunk inputs or cleaned sources.")
     if repair_enabled:
         (output_dir / "repair-report.json").unlink(missing_ok=True)
+    if repair_skipped:
+        repair_enabled = False
     if repair_enabled and adapter is None and (judge_max_calls > 0 or repair_max_calls > 0):
         if judge_max_calls > 0 and (config is None or not judge_model.strip()):
             raise ValueError("Boundary repair requires the configured explicit judge model and provider.")
@@ -614,11 +763,14 @@ def evaluate_chunks(
         source, eval_path, adapter=active_adapter, config=config, judge_model=judge_model,
         max_calls=judge_max_calls, max_judge_chars=max_judge_chars,
         max_chunk_chars=max_chunk_chars if max_chunk_chars is not None else getattr(config, "metadata_chunk_chars", 6000),
-        boundary_diagnostics=bool(repair_enabled),
+        boundary_diagnostics=bool(repair_enabled), judge_mode=judge_mode,
     )
     referred_path = output_dir / "chunks-referred.jsonl"
     initial["referred_chunks"] = build_referred_chunks(source, initial, referred_path)
-    result = {"evaluation": initial, "referred_chunks": str(referred_path), "repair": None}
+    result = {"evaluation": initial, "referred_chunks": str(referred_path), "repair": None,
+              "judge_mode": judge_mode}
+    if repair_skipped:
+        result["repair_skipped"] = repair_skipped
     result["referral_summary"] = initial["referred_chunks"]
     if repair_enabled:
         result["repair"] = repair_chunk_boundaries(

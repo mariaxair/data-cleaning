@@ -24,6 +24,11 @@ BENCHMARK_DIR_DEFAULT = str(_DEFAULTS.benchmark_dir)
 REFERENCE_DIR_DEFAULT = str(_DEFAULTS.benchmark_reference_dir)
 MANUAL_OVERRIDES_DEFAULT = str(_DEFAULTS.manual_overrides_path or "")
 LIVE_LOG_LINES = 400
+EMBEDDING_PRESETS = [
+    "ollama://qllama/bge-m3",
+    "minishlab/potion-base-8M",
+    "minishlab/potion-multilingual-128M",
+]
 
 # Malformed JSONL records raise KeyError/TypeError/AttributeError from stage internals;
 # report those as stage failures instead of letting the GUI event crash.
@@ -91,7 +96,7 @@ STAGE_SETTINGS = {
         ("metadata_chunk_tokens", "int", "Maximum tokens per semantic chunk"),
         ("metadata_chunk_chars", "int", "Maximum characters per chunk"),
         ("metadata_similarity_window", "int", "Semantic similarity window"),
-        ("metadata_delimiters", "delimiters", "Sentence delimiters (one per line; use \\n for newline)"),
+        ("metadata_delimiters", "delimiters", "Sentence delimiters (one per line; use \\n\\n for blank line)"),
         ("metadata_include_delim", "choice:prev|next", "Keep delimiter with previous or next chunk"),
         ("metadata_max_attempts", "int", "Metadata extraction attempts"),
         ("metadata_max_tokens", "int", "Maximum metadata response tokens"),
@@ -105,7 +110,7 @@ STAGE_SETTINGS = {
         ("metadata_chunk_tokens", "int", "Maximum tokens per chunk"),
         ("metadata_chunk_chars", "int", "Maximum characters per chunk"),
         ("metadata_similarity_window", "int", "Semantic similarity window"),
-        ("metadata_delimiters", "delimiters", "Sentence delimiters (one per line; use \\n for newline)"),
+        ("metadata_delimiters", "delimiters", "Sentence delimiters (one per line; use \\n\\n for blank line)"),
         ("metadata_include_delim", "choice:prev|next", "Keep delimiter with previous or next chunk"),
     ],
     "metadata_extraction": [
@@ -701,7 +706,8 @@ def _run_metadata(files: Any, folder: str, dry_run: bool, use_model: bool,
                   base_url: str, metadata_model: str,
                   semantic_enabled: bool | None = None,
                   embedding_model: str | None = None,
-                  *advanced_settings: Any) -> tuple[Any, str, list, list, list[str]]:
+                  *advanced_settings: Any,
+                  chunker_on_legal: bool | None = None) -> tuple[Any, str, list, list, list[str]]:
     """Session settings stay in memory; metadata never rewrites earlier stages."""
     try:
         from corpus_pipeline.artifacts import read_jsonl
@@ -714,6 +720,8 @@ def _run_metadata(files: Any, folder: str, dry_run: bool, use_model: bool,
         config.metadata_model = (metadata_model or "").strip()
         config.metadata_llm_enabled = bool(use_model)
         config.metadata_max_calls = int(max_calls)
+        if chunker_on_legal is not None:
+            config.metadata_chunk_legal_documents = bool(chunker_on_legal)
         if isinstance(semantic_enabled, str):
             config.metadata_chunker = semantic_enabled
             config.metadata_semantic_enabled = config.metadata_chunker == "semantic"
@@ -792,16 +800,20 @@ def _run_llm_quality_evaluation(target: str, input_path: str, stage_output: str,
                                 max_calls: float | None, repair_enabled: bool = False,
                                 repair_max_calls: float | None = None,
                                 chunk_chars: float | None = None,
-                                chunk_tokens: float | None = None) -> tuple[Any, str, list[str]]:
-    """Run an opt-in bounded LLM judge and keep its report outside production JSONL."""
+                                chunk_tokens: float | None = None,
+                                judge_mode: str = "heuristic") -> tuple[Any, str, list[str]]:
+    """Run an opt-in bounded quality judge and keep its report outside production JSONL."""
     try:
         source = Path((input_path or "").strip()).expanduser()
         if not source.is_file():
             return None, f"Select an existing {target} JSONL file to evaluate.", []
         if max_calls in (None, "") or int(max_calls) != float(max_calls) or int(max_calls) < 0:
             return None, "Judge call budget must be a non-negative integer.", []
+        if target == "chunks" and judge_mode not in {"heuristic", "llm"}:
+            return None, "Chunk judge mode must be 'heuristic' or 'llm'.", []
         config = _runtime_config(provider, key, base_url, model, synthesis_model=model,
                                  stage_output=stage_output)
+        config.chunk_judge_mode = judge_mode
         config.chunk_repair_enabled = bool(repair_enabled) if target == "chunks" else False
         if repair_max_calls not in (None, ""):
             if int(repair_max_calls) != float(repair_max_calls) or int(repair_max_calls) < 0:
@@ -833,7 +845,8 @@ def _run_llm_quality_evaluation(target: str, input_path: str, stage_output: str,
             repair_result = benchmark.evaluate_chunks(
                 source, output.parent, config=config, judge_model=model, judge_max_calls=int(max_calls),
                 repair_enabled=bool(repair_enabled), repair_max_calls=config.chunk_repair_max_calls,
-                max_chunk_chars=config.metadata_chunk_chars, max_chunk_tokens=config.metadata_chunk_tokens)
+                max_chunk_chars=config.metadata_chunk_chars, max_chunk_tokens=config.metadata_chunk_tokens,
+                judge_mode=judge_mode)
             result = repair_result["evaluation"]
             referred_output = Path(repair_result["referred_chunks"])
             referral_summary = repair_result["referral_summary"]
@@ -848,14 +861,17 @@ def _run_llm_quality_evaluation(target: str, input_path: str, stage_output: str,
                 artifacts = [str(output), str(referred_output)]
         else:
             result = evaluator(source, output, **kwargs)
-        status = (f"Evaluation complete: {result.get('judged_records', result.get('judged_chunks', 0))} judged, "
+        status = (f"Evaluation complete ({'offline heuristic' if target == 'chunks' and judge_mode == 'heuristic' else 'LLM'} judge): "
+                  f"{result.get('judged_records', result.get('judged_chunks', 0))} judged, "
                   f"{result.get('flagged_records', result.get('flagged_chunks', 0))} flagged, "
-                  f"{result.get('judge_calls', 0)} judge calls. LLM scores are triage signals.")
+                  f"{result.get('judge_calls', 0)} judge calls. Scores are triage signals.")
         if target != "chunks":
             artifacts = [str(output)]
         if target == "chunks":
             status += (f" Derived chunks with referrals: {referral_summary['chunks_with_referrals']}; "
                        "source chunks JSONL remains unchanged.")
+            if repair_result.get("repair_skipped"):
+                status += " Boundary repair skipped: the offline judge does not produce boundary assessments."
             if repair_result["repair"]:
                 repair = repair_result["repair"]
                 status += (f" Repair accepted {repair['accepted_regions']} regions; "
@@ -993,11 +1009,12 @@ def _run_synthesis_agents(files, path, max_samples, dry_run, root, provider, key
 
 
 def _run_synthesis_metadata(files, folder, dry_run, use_model, max_calls, root, provider, key,
-                            base_url, model, semantic, embedding, *settings):
+                            base_url, model, semantic, embedding, chunk_legal=False, *settings):
     """Keep metadata and the chunks consumed by the agents inside Synthesis."""
     metadata_root = _stage_output_path(root) / "synthesis"
     result = _run_metadata(files, folder, dry_run, use_model, max_calls, str(metadata_root), provider,
-                           key, base_url, model, semantic, embedding, *settings)
+                           key, base_url, model, semantic, embedding, *settings,
+                           chunker_on_legal=bool(chunk_legal))
     if result[0] is not None and not dry_run:
         try:
             from corpus_pipeline.metadata.runner import export_synthesis_chunks
@@ -1162,11 +1179,11 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                             value=_DEFAULTS.metadata_chunker, label="Chunker",
                             info="Select the chunking strategy; deterministic fallback remains available.")
                         meta_embedding_model = gr.Dropdown(
-                            choices=list(dict.fromkeys(["minishlab/potion-base-8M", "minishlab/potion-multilingual-128M"] +
+                            choices=list(dict.fromkeys(EMBEDDING_PRESETS +
                                                         ([_DEFAULTS.metadata_embedding_model] if _DEFAULTS.metadata_embedding_model else []))),
                             value=_DEFAULTS.metadata_embedding_model or None, label="Embedding model",
                             allow_custom_value=True, visible=_DEFAULTS.metadata_chunker == "semantic",
-                            info="Choose a preset or enter a Model2Vec/Hugging Face ID or local path.")
+                            info="The ollama:// preset uses a local Ollama server (OLLAMA_HOST, default localhost:11434); install qllama/bge-m3 first. Other Chonkie-compatible IDs and local paths are also accepted.")
                         meta_neural_model = gr.Dropdown(
                             label="Neural model (supported by Chonkie 1.7.0)",
                             choices=list(NEURAL_SUPPORTED_MODELS),
@@ -1181,6 +1198,10 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                         meta_neural_min_chars = gr.Number(
                             label="Neural minimum characters per chunk", value=_DEFAULTS.metadata_neural_min_chars,
                             precision=0, minimum=1, visible=_DEFAULTS.metadata_chunker == "neural")
+                        meta_chunk_legal = gr.Checkbox(
+                            label="Use selected chunker for recognized legal documents",
+                            value=_DEFAULTS.metadata_chunk_legal_documents,
+                            info="Off: keep detected article boundaries. On: selected chunker takes priority; chunks may span several articles.")
                     with gr.Column():
                         meta_dry_run = gr.Checkbox(label="Dry run (no provider/embedding calls)", value=True)
                         meta_chunking_controls = _setting_controls(
@@ -1210,6 +1231,10 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                 chunk_eval_path = gr.Textbox(label="Chunks JSONL to evaluate",
                                              value="data/synthesis/chunking/chunks.jsonl")
                 with gr.Row():
+                    chunk_judge_mode = gr.Dropdown(
+                        label="Judge mode", choices=["heuristic", "llm"],
+                        value=_DEFAULTS.chunk_judge_mode,
+                        info="Offline structural heuristic needs no API key; LLM uses the configured text model.")
                     chunk_judge_budget = gr.Number(label="Judge call budget (0 = deterministic only)", value=100,
                                                    minimum=0, precision=0)
                     chunk_evaluate = gr.Button("Evaluate chunk quality")
@@ -1429,22 +1454,22 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
         _run_synthesis_chunking,
         inputs=[meta_uploads, meta_folder, meta_dry_run, meta_max_calls, stage_output,
                 gen_provider, gen_api_key, gen_base_url, meta_model, meta_chunker,
-                meta_embedding_model, meta_neural_model, meta_neural_device, meta_neural_min_chars,
+                meta_embedding_model, meta_chunk_legal, meta_neural_model, meta_neural_device, meta_neural_min_chars,
                 *meta_advanced, *generation_controls],
         outputs=[meta_summary, meta_status, meta_fields, meta_queue, meta_downloads])
     chunk_evaluate.click(
-        lambda path, root, provider, key, base_url, model, budget, repair, repair_budget, chars, tokens:
+        lambda path, root, provider, key, base_url, model, budget, repair, repair_budget, chars, tokens, judge_mode:
             _run_llm_quality_evaluation("chunks", path, root, provider, key, base_url, model,
-                                        budget, repair, repair_budget, chars, tokens),
+                                        budget, repair, repair_budget, chars, tokens, judge_mode),
         inputs=[chunk_eval_path, stage_output, gen_provider, gen_api_key, gen_base_url, gen_model,
                 chunk_judge_budget, chunk_repair_enabled, chunk_repair_budget,
-                meta_chunking_controls[2], meta_chunking_controls[1]],
+                meta_chunking_controls[2], meta_chunking_controls[1], chunk_judge_mode],
         outputs=[chunk_eval_summary, chunk_eval_status, chunk_eval_downloads])
     meta_run.click(
         _run_synthesis_metadata,
         inputs=[meta_uploads, meta_folder, meta_dry_run, meta_live, meta_max_calls, stage_output,
                 gen_provider, gen_api_key, gen_base_url, meta_model, meta_chunker,
-                meta_embedding_model, meta_neural_model, meta_neural_device, meta_neural_min_chars,
+                meta_embedding_model, meta_chunk_legal, meta_neural_model, meta_neural_device, meta_neural_min_chars,
                 *meta_advanced, *generation_controls],
         outputs=[meta_summary, meta_status, meta_fields, meta_queue, meta_downloads])
     meta_evaluate.click(

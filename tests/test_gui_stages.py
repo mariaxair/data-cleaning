@@ -191,9 +191,9 @@ def test_metadata_gui_passes_chonkie_settings_to_the_run(tmp_path: Path, monkeyp
     monkeypatch.setattr("corpus_pipeline.settings.load_json", lambda _: {"fields": []})
     result = _run_metadata(
         [str(source)], "", False, False, 5, str(tmp_path / "training"),
-        "heiyu", "", "", "", True, "minishlab/potion-multilingual-128M")
+        "heiyu", "", "", "", True, "ollama://qllama/bge-m3")
 
-    assert captured == {"enabled": True, "embedding": "minishlab/potion-multilingual-128M", "dry_run": False}
+    assert captured == {"enabled": True, "embedding": "ollama://qllama/bge-m3", "dry_run": False}
     assert "Chonkie: 1 documents" in result[1]
 
 
@@ -278,6 +278,7 @@ def test_every_runtime_setting_is_available_or_has_a_nonredundant_equivalent():
         "topic_max_calls", "stage_output_dir", "metadata_model", "metadata_llm_enabled",
         "metadata_max_calls", "metadata_semantic_enabled", "metadata_embedding_model", "review_llm_enabled",
         "metadata_chunker", "metadata_neural_model", "metadata_neural_device", "metadata_neural_min_chars",
+        "metadata_chunk_legal_documents", "chunk_judge_mode",
     }
     # Stage buttons replace CLI auto-selection flags; skip-window is fixed by the source contract.
     equivalents = {"synthesis_enabled", "metadata_enabled", "review_enabled", "corpus_processing_enabled",
@@ -455,6 +456,7 @@ def test_gradio_events_share_controls_and_do_not_duplicate_session_fields():
     metadata = callbacks["_run_synthesis_metadata"].inputs
     embedding = next(c for c in metadata if c.label == "Embedding model")
     assert embedding.allow_custom_value
+    assert embedding.value == "ollama://qllama/bge-m3"
     chunker = next(c for c in metadata if c.label == "Chunker")
     assert isinstance(chunker, gr.Dropdown)
     assert {"recursive", "semantic", "neural"} <= {value for _, value in chunker.choices}
@@ -707,6 +709,7 @@ def test_chunk_repair_gui_forwards_limits_budget_and_has_explicit_agent_selectio
     assert report and "Repair accepted 0" in status and len(paths) == 5
     assert captured["repair_enabled"] and captured["repair_max_calls"] == 8
     assert captured["max_chunk_chars"] == 1234 and captured["max_chunk_tokens"] == 567
+    assert captured["judge_mode"] == "heuristic"
     choices = [c["props"]["choices"] for c in demo.config["components"]
                if c.get("props", {}).get("label") == "Choose the chunks supplied to the agents"]
     assert choices and "Repaired chunks" in str(choices)
@@ -726,3 +729,36 @@ def test_chunk_repair_gui_withholds_provider_errors(tmp_path, monkeypatch):
     _, status, outputs = _run_llm_quality_evaluation(
         "chunks", str(source), str(tmp_path), "openai", "opaque-private-key", "", "judge", 0, True)
     assert "opaque-private-key" not in status and outputs == []
+
+
+
+def test_chunk_judge_mode_dropdown_matches_config_default():
+    from app import _DEFAULTS, demo
+    props = [component.get("props", {}) for component in demo.config["components"]
+             if component.get("props", {}).get("label") == "Judge mode"]
+    assert len(props) == 1
+    assert props[0]["value"] == _DEFAULTS.chunk_judge_mode
+    assert "heuristic" in str(props[0]["choices"]) and "llm" in str(props[0]["choices"])
+
+
+def test_synthesis_chunking_callback_passes_legal_override(tmp_path, monkeypatch):
+    from app import _run_synthesis_metadata, demo
+    from corpus_pipeline import metadata
+    import corpus_pipeline.metadata.runner as runner
+    captured = {}
+    def fake_discover(paths, config, *, dry_run=False):
+        captured["chunk_legal"] = config.metadata_chunk_legal_documents
+        return {"processed": 0, "model_calls": 0, "review_cases": 0, "chunkers": {}}
+    monkeypatch.setattr(runner, "discover_metadata", fake_discover)
+    monkeypatch.setattr("corpus_pipeline.settings.load_json", lambda _: {"fields": []})
+    # Empty path returns early; the callback's actual configuration is asserted through _run_metadata below.
+    from app import _run_metadata
+    source = tmp_path / "source.txt"
+    source.write_text("Generic text", encoding="utf-8")
+    _run_metadata([str(source)], "", True, False, 5, str(tmp_path / "out"), "heiyu", "", "", "",
+                  "semantic", "ollama://qllama/bge-m3", "neural-model", "cpu", 10,
+                  *_settings("metadata"), chunker_on_legal=True)
+    assert captured["chunk_legal"] is True
+    options = [item for item in demo.config["components"]
+               if item.get("props", {}).get("label") == "Use selected chunker for recognized legal documents"]
+    assert len(options) == 1 and options[0]["props"]["value"] is False

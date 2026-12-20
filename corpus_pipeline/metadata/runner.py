@@ -22,6 +22,40 @@ from .legal import legal_extract
 from .registry import FieldRegistry, normalize_label
 
 
+class _ReusableMetadataChunker:
+    """Create the selected Chonkie chunker lazily and reuse it for the current batch."""
+
+    def __init__(self, config: PipelineConfig, kind: str):
+        self.config, self.kind = config, kind
+        self.delegate = None
+        self.initialization_error = None
+        self.last_initialization_s = self.last_chunk_s = 0.0
+
+    def reset_metrics(self) -> None:
+        """Reset per-document timings without unloading the model."""
+        self.last_initialization_s = self.last_chunk_s = 0.0
+
+    def chunk(self, text: str):
+        """Initialize once, then chunk the supplied text."""
+        if self.initialization_error is not None:
+            raise self.initialization_error
+        if self.delegate is None:
+            from .chunking import _neural, _semantic
+            started = time.perf_counter()
+            try:
+                self.delegate = (_semantic if self.kind == "semantic" else _neural)(self.config)
+            except Exception as error:
+                self.initialization_error = error
+                raise
+            finally:
+                self.last_initialization_s = time.perf_counter() - started
+        started = time.perf_counter()
+        try:
+            return self.delegate.chunk(text)
+        finally:
+            self.last_chunk_s = time.perf_counter() - started
+
+
 def _safe(value, config: PipelineConfig):
     """Never persist credentials, including adapter-provided/raw audit strings."""
     if isinstance(value, str):
@@ -67,8 +101,19 @@ def _prepare(path: Path, config: PipelineConfig, dry_run: bool, chunker=None) ->
     report_path = path.with_suffix(".report.json")
     report = load_json(report_path)
     legal = legal_extract(text)
-    chunks, info = chunk_document(text, config, legal_spans=legal["spans"] if legal["likely"] else None,
+    preserve_legal_spans = legal["likely"] and not config.metadata_chunk_legal_documents
+    if hasattr(chunker, "reset_metrics"):
+        chunker.reset_metrics()
+    chunk_started = time.perf_counter()
+    chunks, info = chunk_document(text, config, legal_spans=legal["spans"] if preserve_legal_spans else None,
                                   dry_run=dry_run, chunker=chunker)
+    chunking_elapsed_s = time.perf_counter() - chunk_started
+    if legal["likely"] and not preserve_legal_spans:
+        for chunk in chunks:
+            chunk["article_numbers"] = list(dict.fromkeys(
+                number for article in legal.get("spans", [])
+                if article["start"] < chunk["end"] and article["end"] > chunk["start"]
+                for number in article.get("article_numbers", [])))
     for chunk in chunks:
         chunk.update(chunk_id=fingerprint([source_hash, chunk["start"], chunk["end"]]), document_id=source_hash,
                      parent_id=source_hash, metadata_inheritance="document_reference")
@@ -76,7 +121,12 @@ def _prepare(path: Path, config: PipelineConfig, dry_run: bool, chunker=None) ->
     document.document_type = "structured_legal" if legal["likely"] else "unknown"
     document.processing = {**info, "route": "legal" if legal["status"] == "complete" else
                           "legal_fallback" if legal["likely"] else "generic", "legal_status": legal["status"],
+                          "legal_chunking_strategy": ("selected_general_chunker" if legal["likely"] and not preserve_legal_spans
+                                                       else "article_structure" if legal["likely"] else "general"),
                           "cleaned_source": str(path), "cleaned_sha256": source_hash,
+                          "chunking_elapsed_s": chunking_elapsed_s,
+                          "chunker_initialization_s": getattr(chunker, "last_initialization_s", 0.0),
+                          "chunker_execution_s": getattr(chunker, "last_chunk_s", 0.0),
                           "original_source": report.get("source"), "original_source_sha256": report.get("source_sha256"),
                           "page_map": [{"start": c["start"], "end": c["end"], "pages": c["pages"]} for c in chunks],
                           "provider": config.ocr_provider, "model": config.metadata_model,
@@ -104,6 +154,11 @@ def discover_metadata(paths: list[Path], config: PipelineConfig, *, dry_run: boo
     config.validate_metadata()
     if any(path.suffix.lower() not in {".txt", ".md"} for path in paths):
         raise ValueError("Metadata consumes cleaned TXT/MD; run extraction first.")
+    effective_chunker = config.metadata_chunker
+    if effective_chunker == "recursive" and config.metadata_semantic_enabled:
+        effective_chunker = "semantic"
+    if chunker is None and not dry_run and effective_chunker in {"semantic", "neural"}:
+        chunker = _ReusableMetadataChunker(config, effective_chunker)
     output = config.stage_output_dir / "metadata"
     prepared, failed = [], []
     for path in sorted(set(paths), key=lambda item: str(item)):
@@ -123,7 +178,9 @@ def discover_metadata(paths: list[Path], config: PipelineConfig, *, dry_run: boo
                            "chunker": doc.processing["chunker"], "degraded": doc.processing["degraded"],
                            "fallback_reason": doc.processing["fallback_reason"], "warnings": doc.warnings,
                            "estimated_requests": len(windows),
-                            "legal_structure_spans": len(legal["spans"])} for doc, _, legal, windows in prepared],
+                           "legal_structure_spans": len(legal["spans"]),
+                           "legal_chunking_strategy": doc.processing.get("legal_chunking_strategy")}
+                          for doc, _, legal, windows in prepared],
             "estimated_requests": sum(len(windows) for _, _, _, windows in prepared), "failed": failed}
     write_json(output / "plan.json", _safe(plan, config))
     if dry_run:
@@ -288,6 +345,9 @@ def discover_metadata(paths: list[Path], config: PipelineConfig, *, dry_run: boo
                "statuses": dict(Counter(d["metadata_status"] for d in current)),
                "chunkers": dict(Counter(d["processing"]["chunker"] for d in current)),
                "degraded_documents": sum(d["processing"]["degraded"] for d in current),
+               "chunking_elapsed_s": round(sum(d["processing"].get("chunking_elapsed_s", 0) for d in current), 4),
+               "chunker_initialization_s": round(sum(d["processing"].get("chunker_initialization_s", 0) for d in current), 4),
+               "chunker_execution_s": round(sum(d["processing"].get("chunker_execution_s", 0) for d in current), 4),
                "review_cases": len(queue), "fields": dict(Counter(row["observation"].get("field_id") or "unmapped" for row in rows)),
                "confidence_bands": dict(Counter("high" if row["observation"]["confidence"] >= 0.9 else "low" for row in rows)),
                "failure_reasons": dict(Counter(row.get("observation", {}).get("reason", row.get("reason")) for row in queue)),
@@ -343,7 +403,7 @@ def export_synthesis_chunks(config: PipelineConfig, sources: list[Path], *, meta
                    "level": chunk.get("level", "passage"),
                    "source_partial": document["processing"].get("source_partial", False),
                    "source_damaged": document["processing"].get("source_damaged", False),
-                   "chunking": {k: document["processing"].get(k) for k in ("chunker", "degraded", "fallback_reason")}}
+                   "chunking": {k: document["processing"].get(k) for k in ("chunker", "degraded", "fallback_reason", "embedding_model")}}
             rows.append(row)
     output = config.stage_output_dir / "synthesis" / "chunking"
     write_jsonl(output / "chunks.jsonl", rows)

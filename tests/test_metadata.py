@@ -288,6 +288,34 @@ def test_metadata_legal_offline_and_generic_unknown(tmp_path):
     assert generic["language"]["value"] == generic["domains"][0]["value"] == "unknown"
 
 
+def test_selected_chunker_can_override_legal_article_boundaries(tmp_path):
+    from types import SimpleNamespace
+    law = tmp_path / "law.md"
+    text = ("\u0645\u0631\u0633\u0648\u0645 \u0631\u0626\u0627\u0633\u064a \u0631\u0642\u0645 26-90\n"
+            "\u0627\u0644\u0645\u0627\u062f\u0629 1\nTexte de l article un.\n"
+            "\u0627\u0644\u0645\u0627\u062f\u0629 2 : Article two text.")
+    law.write_text(text, encoding="utf-8")
+
+    class Fake:
+        def __init__(self):
+            self.calls = 0
+
+        def chunk(self, source):
+            self.calls += 1
+            return [SimpleNamespace(start_index=0, end_index=len(source), text=source, token_count=10)]
+
+    fake = Fake()
+    config = metadata_config(tmp_path, metadata_chunker="semantic", metadata_chunk_legal_documents=True)
+    discover_metadata([law], config, chunker=fake)
+    doc = read_jsonl(config.stage_output_dir / "metadata/documents.jsonl")[0]
+    assert fake.calls == 1
+    assert doc["processing"]["chunker"] == "chonkie_semantic_1.7.0"
+    assert doc["processing"]["legal_chunking_strategy"] == "selected_general_chunker"
+    assert len(doc["chunks"]) == 1
+    assert "".join(chunk["text"] for chunk in doc["chunks"]) == law.read_bytes().decode("utf-8")
+    assert set(doc["chunks"][0]["article_numbers"]) == {"1", "2"}
+
+
 class FakeMetadata:
     def __init__(self):
         self.calls = []
@@ -479,6 +507,64 @@ def test_chonkie_pinned_constructor_and_delimiter_policy(monkeypatch):
         module._semantic(config)
 
 
+def test_semantic_embedding_default_is_local_ollama():
+    assert PipelineConfig().metadata_embedding_model == "ollama://qllama/bge-m3"
+
+
+def test_ollama_embedding_scheme_builds_local_adapter(monkeypatch):
+    import sys
+    import corpus_pipeline.metadata.chunking as module
+    import corpus_pipeline.metadata.ollama_embeddings as adapter
+    seen = {}
+    def constructor(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    sentinel = object()
+    monkeypatch.setattr(adapter, "OllamaEmbeddings", lambda model: sentinel)
+    monkeypatch.setitem(sys.modules, "chonkie", SimpleNamespace(SemanticChunker=constructor))
+    monkeypatch.setattr(module, "version", lambda _: "1.7.0")
+    module._semantic(PipelineConfig(metadata_embedding_model="ollama://qllama/bge-m3"))
+    assert seen["embedding_model"] is sentinel
+
+
+def test_ollama_embeddings_batch_dimension_and_approximate_tokenizer(monkeypatch):
+    from corpus_pipeline.metadata import ollama_embeddings as adapter
+    calls = []
+
+    class Response:
+        def __init__(self, payload):
+            self.payload = payload
+            self.status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.payload
+
+    def post(url, json, timeout):
+        calls.append((url, json, timeout))
+        if url.endswith("/api/show"):
+            return Response({"model_info": {"bert.embedding_length": 4}})
+        return Response({"embeddings": [[float(index), 0.0, 0.0, 1.0] for index in range(len(json["input"]))]})
+
+    monkeypatch.setattr(adapter.requests, "post", post)
+    embedder = adapter.OllamaEmbeddings("qllama/bge-m3", host="127.0.0.1:11434", batch_size=1)
+    vectors = embedder.embed_batch(["first", "second"])
+    assert [vector.tolist() for vector in vectors] == [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
+    assert embedder.dimension == 4
+    assert [call[1]["input"] for call in calls if call[0].endswith("/api/embed")] == [["first"], ["second"]]
+    assert all(call[0].startswith("http://127.0.0.1:11434") for call in calls)
+    tokenizer = embedder.get_tokenizer()
+    assert tokenizer.count_tokens_batch(["hello world", "مرحبا بالعالم"])[0] >= 2
+    assert tokenizer.decode(tokenizer.encode("نص عربي")) == "نص عربي"
+
+    uncalled = adapter.OllamaEmbeddings("qllama/bge-m3", host="http://localhost:11434")
+    assert uncalled.dimension == 4
+    assert calls[-1][0].endswith("/api/show")
+
+
 @pytest.mark.parametrize("include_delim", ["prev", "next"])
 def test_installed_chonkie_semantic_api_without_model_download(monkeypatch, include_delim):
     """Exercise the real optional package; no models, tokenizer files, or network."""
@@ -550,7 +636,7 @@ def test_chonkie_import_and_execution_failures_preserve_source(monkeypatch, fail
     assert all(text[c["start"]:c["end"]] == c["text"] for c in chunks)
 
 
-@pytest.mark.parametrize("defect", ["gap", "overlap", "text", "truncation", "tokens", "negative_tokens", "size"])
+@pytest.mark.parametrize("defect", ["gap", "overlap", "text", "truncation", "tokens", "negative_tokens"])
 def test_chonkie_invalid_chunks_fall_back_with_exact_reconstruction(defect):
     text = "Bonjour.\r\nالعربية؟\n\nSuite du document."
 
@@ -572,9 +658,27 @@ def test_chonkie_invalid_chunks_fall_back_with_exact_reconstruction(defect):
                 first.token_count = -1
             return [first, second]
 
-    config = PipelineConfig(metadata_semantic_enabled=True, metadata_chunk_chars=10 if defect == "size" else 6000)
+    config = PipelineConfig(metadata_semantic_enabled=True)
     chunks, info = chunk_document(text, config, chunker=InvalidChunks())
     assert info["degraded"] and info["chunker"] == "paragraph_recursive"
+    assert "".join(c["text"] for c in chunks) == text
+    assert all(text[c["start"]:c["end"]] == c["text"] for c in chunks)
+
+
+def test_oversized_semantic_chunks_are_subdivided_without_fallback():
+    text = "Bonjour.\r\nالعربية؟\n\nSuite du document."
+
+    class OversizedChunks:
+        def chunk(self, source):
+            middle = len(source) // 2
+            return [SimpleNamespace(start_index=0, end_index=middle, text=source[:middle], token_count=8),
+                    SimpleNamespace(start_index=middle, end_index=len(source), text=source[middle:], token_count=8)]
+
+    config = PipelineConfig(metadata_semantic_enabled=True, metadata_chunk_chars=10)
+    chunks, info = chunk_document(text, config, chunker=OversizedChunks())
+    assert not info["degraded"] and info["chunker"] == "chonkie_semantic_1.7.0"
+    assert info["oversized_semantic_chunks_subdivided"] == 2
+    assert chunks and max(c["char_count"] for c in chunks) <= 10
     assert "".join(c["text"] for c in chunks) == text
     assert all(text[c["start"]:c["end"]] == c["text"] for c in chunks)
 
@@ -812,6 +916,78 @@ def test_chunk_quality_benchmark_judge_is_opt_in_and_call_bounded(tmp_path):
 
     with pytest.raises(ValueError, match="explicit judge model"):
         evaluate_chunk_quality(chunks, tmp_path / "offline.json")
+
+
+def test_heuristic_chunk_judge_scores_structure_and_suggests_neighbors():
+    from corpus_pipeline.benchmark import heuristic_chunk_judge
+
+    response = heuristic_chunk_judge(
+        "This depends on the earlier definition and",
+        min_chunk_chars=10, previous_id="prev", next_id="next")
+    assert response["method"] == "heuristic"
+    assert response["standalone"] <= 2
+    assert "heuristic_reference_start" in response["issues"]
+    assert "heuristic_connector_ending" in response["issues"]
+    assert response["referral_chunk_ids"] == ["prev", "next"]
+    heading = heuristic_chunk_judge("# Complete heading", previous_id="prev")
+    assert heading["standalone"] == 5 and heading["referral_chunk_ids"] == []
+    complete = heuristic_chunk_judge("A complete standalone sentence ends here.", previous_id="prev",
+                                     min_chunk_chars=10)
+    assert complete["standalone"] == 5 and not complete["issues"]
+
+
+def test_heuristic_chunk_evaluation_is_offline_and_derives_referrals(tmp_path):
+    from corpus_pipeline.benchmark import build_referred_chunks, evaluate_chunk_quality
+    from corpus_pipeline.artifacts import read_jsonl, write_jsonl
+
+    source = tmp_path / "source.txt"
+    parts = ["First passage explains the rule.\n",
+             "This depends on the earlier definition and",
+             "then it finishes with a complete sentence.\n"]
+    text = "".join(parts)
+    source.write_bytes(text.encode("utf-8"))
+    chunks = tmp_path / "chunks.jsonl"
+    rows = []
+    cursor = 0
+    for chunk_id, part in zip(("first", "middle", "last"), parts):
+        rows.append({"text": part, "source": source.name, "uuid": chunk_id, "provenance": {
+            "document_id": "doc", "unit_id": chunk_id, "cleaned_source_file": str(source),
+            "char_start": cursor, "char_end": cursor + len(part)}})
+        cursor += len(part)
+    write_jsonl(chunks, rows)
+    original = chunks.read_bytes()
+
+    report = evaluate_chunk_quality(chunks, tmp_path / "evaluation.json", judge_mode="heuristic",
+                                    min_chunk_chars=10)
+    assert report["judge_mode"] == "heuristic"
+    assert report["judge_calls"] == 0 and report["judged_chunks"] == 3
+    middle = report["results"][1]["judge"]
+    assert middle["method"] == "heuristic"
+    assert set(middle["referral_chunk_ids"]) == {"first", "last"}
+    referred_path = tmp_path / "chunks-referred.jsonl"
+    summary = build_referred_chunks(chunks, report, referred_path)
+    assert summary["chunks_with_referrals"] >= 1
+    referred = read_jsonl(referred_path)
+    assert referred[1]["referral_chunk_ids"] == ["first", "last"]
+    assert chunks.read_bytes() == original
+
+
+def test_evaluate_chunks_heuristic_skips_repair_and_model_requirements(tmp_path):
+    from corpus_pipeline.benchmark import evaluate_chunks
+    from corpus_pipeline.artifacts import write_jsonl
+
+    chunks = tmp_path / "chunks.jsonl"
+    write_jsonl(chunks, [{"text": "First complete chunk.", "provenance": {
+        "document_id": "doc", "unit_id": "a", "char_start": 0, "char_end": 21}}])
+    output = tmp_path / "out"
+    result = evaluate_chunks(chunks, output, config=None, judge_mode="heuristic", repair_enabled=True)
+    assert result["judge_mode"] == "heuristic"
+    assert result["evaluation"]["judged_chunks"] == 1
+    assert result["evaluation"]["judge_calls"] == 0
+    assert result["repair"] is None
+    assert result["repair_skipped"] == "heuristic_judge_has_no_boundary_assessments"
+    assert not (output / "repair-report.json").exists()
+    assert (output / "chunks-referred.jsonl").is_file()
 
 
 def test_chunk_judge_referrals_are_adjacent_and_derived_file_preserves_source(tmp_path):
@@ -1369,3 +1545,52 @@ def test_boundary_repair_same_chunk_ids_in_different_documents_stay_independent(
     for row in repaired:
         assert row["text"] == expected[row["provenance"]["document_id"]]
         assert not row.get("referral_chunk_ids")
+
+
+
+def test_semantic_chunker_default_delimiter_keeps_blank_lines_not_each_table_row(monkeypatch):
+    monkeypatch.delenv("METADATA_DELIMITERS", raising=False)
+    config = PipelineConfig()
+    assert "\n\n" in config.metadata_delimiters
+    assert "\n" not in config.metadata_delimiters
+
+
+def test_metadata_batch_reuses_lazy_chunker_and_reports_separate_timings(tmp_path, monkeypatch):
+    import corpus_pipeline.metadata.chunking as chunking
+    calls = {"init": 0, "chunk": 0}
+    class FakeChunker:
+        def chunk(self, text):
+            calls["chunk"] += 1
+            return [SimpleNamespace(start_index=0, end_index=len(text), text=text, token_count=10)]
+    def create(_config):
+        calls["init"] += 1
+        return FakeChunker()
+    monkeypatch.setattr(chunking, "_semantic", create)
+    sources = []
+    for name in ("first.txt", "second.txt", "third.txt"):
+        path = tmp_path / name
+        path.write_text(f"Narrative paragraph {name} with ordinary information.\n\nA second paragraph.", encoding="utf-8")
+        sources.append(path)
+    config = PipelineConfig(stage_output_dir=tmp_path / "out", metadata_chunker="semantic",
+                            metadata_embedding_model="fake-local")
+    result = discover_metadata(sources, config)
+    assert calls == {"init": 1, "chunk": 3}
+    assert result["chunker_initialization_s"] >= 0
+    assert result["chunker_execution_s"] >= 0 and result["chunking_elapsed_s"] >= 0
+    docs = read_jsonl(config.stage_output_dir / "metadata/documents.jsonl")
+    assert len(docs) == 3
+    assert all(doc["processing"]["chunker"] == "chonkie_semantic_1.7.0" for doc in docs)
+    assert all("chunking_elapsed_s" in doc["processing"] and "chunker_execution_s" in doc["processing"]
+               for doc in docs)
+
+
+def test_metadata_batch_dry_run_does_not_initialize_shared_chunker(tmp_path, monkeypatch):
+    import corpus_pipeline.metadata.chunking as chunking
+    monkeypatch.setattr(chunking, "_semantic", lambda _: pytest.fail("dry run must not load embeddings"))
+    source = tmp_path / "source.md"
+    source.write_text("A prose document without legal structure.", encoding="utf-8")
+    result = discover_metadata([source], PipelineConfig(stage_output_dir=tmp_path / "out",
+                                                         metadata_chunker="semantic",
+                                                         metadata_embedding_model="fake"), dry_run=True)
+    assert result["model_calls"] == 0
+    assert result["documents"][0]["chunker"] == "paragraph_recursive"

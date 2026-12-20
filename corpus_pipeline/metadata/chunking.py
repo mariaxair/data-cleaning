@@ -15,6 +15,15 @@ NEURAL_SUPPORTED_MODELS = (
 )
 
 
+def _resolve_embedding_model(identifier: str):
+    """Resolve ``ollama://`` identifiers locally; leave other IDs to Chonkie."""
+    identifier = identifier.strip()
+    if identifier.startswith("ollama://"):
+        from .ollama_embeddings import OllamaEmbeddings
+        return OllamaEmbeddings(model=identifier[len("ollama://"):])
+    return identifier
+
+
 def _semantic(config: PipelineConfig):
     """Explicit enablement may initialize the operator-selected embedding model."""
     if version("chonkie") != CHONKIE_VERSION:
@@ -24,7 +33,8 @@ def _semantic(config: PipelineConfig):
     from chonkie import SemanticChunker
     # 1.7.0 retains these public arguments and Chunk's character-index fields.
     return SemanticChunker(
-        embedding_model=config.metadata_embedding_model, threshold=config.metadata_semantic_threshold,
+        embedding_model=_resolve_embedding_model(config.metadata_embedding_model),
+        threshold=config.metadata_semantic_threshold,
         chunk_size=config.metadata_chunk_tokens, similarity_window=config.metadata_similarity_window,
         skip_window=0, delim=config.metadata_delimiters, include_delim=config.metadata_include_delim)
 
@@ -72,6 +82,7 @@ def chunk_document(text: str, config: PipelineConfig, *, legal_spans: list[dict]
     """Validate reconstruction; legal spans always take priority, including dry runs."""
     config.validate_metadata()
     reason, selected = None, "legal_structure" if legal_spans is not None else "paragraph_recursive"
+    semantic_subdivided = 0
     spans = legal_spans
     if spans is None:
         selected_chunker = config.metadata_chunker
@@ -82,22 +93,43 @@ def chunk_document(text: str, config: PipelineConfig, *, legal_spans: list[dict]
         if selected_chunker == "semantic" and not dry_run:
             try:
                 proposal = (chunker or _semantic(config)).chunk(text) if text else []
-                candidate, cursor = [], 0
+                candidate, cursor, subdivided = [], 0, 0
                 for item in proposal:
                     start, end = item.start_index, item.end_index
-                    if (type(start) is not int or type(end) is not int or start != cursor or
-                            not start < end <= len(text) or text[start:end] != item.text or
-                            type(item.token_count) is not int or not 0 <= item.token_count <= config.metadata_chunk_tokens or
-                            end - start > config.metadata_chunk_chars):
-                        raise ValueError("Unverified semantic chunk offsets/size.")
-                    candidate.append({"start": start, "end": end, "token_count": item.token_count})
+                    if type(start) is not int or type(end) is not int:
+                        raise ValueError("Unverified semantic chunk offsets.")
+                    body = text[start:end]
+                    # Token counts cannot exceed a small multiple of the source
+                    # characters; reject clearly broken proposals rather than
+                    # silently treating them as merely oversized chunks.
+                    if (start != cursor or not start < end <= len(text) or body != item.text or
+                            type(item.token_count) is not int or
+                            not 0 <= item.token_count <= max(1, len(body)) * 4):
+                        raise ValueError("Unverified semantic chunk offsets/text/tokens.")
+                    if (item.token_count <= config.metadata_chunk_tokens and
+                            end - start <= config.metadata_chunk_chars):
+                        candidate.append({"start": start, "end": end, "token_count": item.token_count})
+                    else:
+                        # Chonkie cannot split a single oversized sentence/paragraph.
+                        # Keep its other semantic boundaries and subdivide only the
+                        # offending span at deterministic source positions.
+                        for offset_start, offset_end in recursive_spans(
+                                body, config.metadata_chunk_chars, config.metadata_chunk_tokens):
+                            candidate.append({"start": start + offset_start, "end": start + offset_end,
+                                              "token_count": None})
+                        subdivided += 1
                     cursor = end
                 if cursor != len(text):
                     raise ValueError("Incomplete semantic reconstruction.")
                 spans, selected = candidate, f"chonkie_semantic_{CHONKIE_VERSION}"
+                semantic_subdivided = subdivided
             except Exception:
+                import logging
+                logging.getLogger(__name__).exception(
+                    "Semantic chunker failed; using deterministic fallback")
                 # Exceptions can contain paths/credentials; keep a fixed, actionable reason.
-                reason = "Semantic chunking unavailable or failed source/size validation; using deterministic fallback."
+                reason = ("Semantic chunking unavailable or failed source validation; "
+                          "check the application log for the cause. Using deterministic fallback.")
         elif selected_chunker == "neural" and not dry_run:
             try:
                 proposal = (chunker or _neural(config)).chunk(text) if text else []
@@ -153,5 +185,10 @@ def chunk_document(text: str, config: PipelineConfig, *, legal_spans: list[dict]
                        "article_numbers": span.get("article_numbers", [])})
     if "".join(chunk["text"] for chunk in chunks) != text:
         raise ValueError("Chunk reconstruction must exactly match the source.")
-    return chunks, {"chunker": selected, "degraded": reason is not None, "fallback_reason": reason,
-                    "reconstruction_exact": True, "intentional_gaps": []}
+    info = {"chunker": selected, "degraded": reason is not None, "fallback_reason": reason,
+            "reconstruction_exact": True, "intentional_gaps": []}
+    if selected.startswith("chonkie_semantic"):
+        info["embedding_model"] = config.metadata_embedding_model.strip()
+    if semantic_subdivided:
+        info["oversized_semantic_chunks_subdivided"] = semantic_subdivided
+    return chunks, info

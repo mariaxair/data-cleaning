@@ -75,19 +75,22 @@ class TrainingSettings:
     metadata_semantic_enabled: bool = field(default_factory=lambda: env_bool("METADATA_SEMANTIC_ENABLED"))
     metadata_chunker: str = field(default_factory=lambda: os.getenv(
         "METADATA_CHUNKER", "semantic" if env_bool("METADATA_SEMANTIC_ENABLED") else "recursive"))
-    metadata_embedding_model: str = field(default_factory=lambda: os.getenv("METADATA_EMBEDDING_MODEL", ""))
+    metadata_embedding_model: str = field(default_factory=lambda: os.getenv(
+        "METADATA_EMBEDDING_MODEL", "ollama://qllama/bge-m3"))
     metadata_neural_model: str = field(default_factory=lambda: os.getenv(
         "METADATA_NEURAL_MODEL", "mirth/chonky_modernbert_base_1"))
     metadata_neural_device: str = field(default_factory=lambda: os.getenv("METADATA_NEURAL_DEVICE", "cpu"))
     metadata_neural_min_chars: int = field(default_factory=lambda: int(os.getenv("METADATA_NEURAL_MIN_CHARS", "10")))
+    metadata_chunk_legal_documents: bool = field(default_factory=lambda: env_bool("METADATA_CHUNK_LEGAL_DOCUMENTS"))
     chunk_repair_enabled: bool = field(default_factory=lambda: env_bool("CHUNK_REPAIR_ENABLED"))
     chunk_repair_max_calls: int = field(default_factory=lambda: int(os.getenv("CHUNK_REPAIR_MAX_CALLS", "20")))
+    chunk_judge_mode: str = field(default_factory=lambda: os.getenv("CHUNK_JUDGE_MODE", "heuristic"))
     metadata_semantic_threshold: float = field(default_factory=lambda: float(os.getenv("METADATA_SEMANTIC_THRESHOLD", "0.8")))
     metadata_chunk_tokens: int = field(default_factory=lambda: int(os.getenv("METADATA_CHUNK_TOKENS", "2048")))
     metadata_similarity_window: int = field(default_factory=lambda: int(os.getenv("METADATA_SIMILARITY_WINDOW", "3")))
     metadata_skip_window: int = field(default_factory=lambda: int(os.getenv("METADATA_SKIP_WINDOW", "0")))
     metadata_delimiters: list[str] = field(default_factory=lambda: json.loads(os.getenv(
-        "METADATA_DELIMITERS", '[". ", "! ", "? ", "؟", "؛", "\\n"]')))
+        "METADATA_DELIMITERS", '[". ", "! ", "? ", "؟", "؛", "\\n\\n"]')))
     metadata_include_delim: str = field(default_factory=lambda: os.getenv("METADATA_INCLUDE_DELIM", "prev"))
     metadata_match_threshold: float = field(default_factory=lambda: float(os.getenv("METADATA_MATCH_THRESHOLD", "0.95")))
     metadata_match_margin: float = field(default_factory=lambda: float(os.getenv("METADATA_MATCH_MARGIN", "0.1")))

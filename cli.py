@@ -31,6 +31,8 @@ def main() -> int:
                         help="Explicit text model for quality judging (defaults to SYNTHESIS_MODEL)")
     parser.add_argument("--chunk-judge-max-calls", "--quality-judge-max-calls", dest="chunk_judge_max_calls",
                         type=int, default=100, help="Maximum LLM judge calls per evaluation (0 disables judging)")
+    parser.add_argument("--chunk-judge-mode", choices=["heuristic", "llm"],
+                        help="Chunk judge: offline structural heuristic (default) or bounded LLM")
     parser.add_argument("--chunk-repair", action=argparse.BooleanOptionalAction, default=None,
                         help="Repair explicitly defective boundaries after chunk evaluation (default: config)")
     parser.add_argument("--chunk-repair-max-calls", type=int,
@@ -114,20 +116,26 @@ def main() -> int:
     if args.chunk_evaluate:
         from corpus_pipeline.benchmark import evaluate_chunk_quality, evaluate_chunks
         judge_model = args.chunk_judge_model if args.chunk_judge_model is not None else config.synthesis_model
+        judge_mode = args.chunk_judge_mode or config.chunk_judge_mode
         repair = config.chunk_repair_enabled if args.chunk_repair is None else args.chunk_repair
         try:
             if repair:
                 run = evaluate_chunks(
                     args.chunk_evaluate, config.stage_output_dir / "synthesis" / "chunking",
                     config=config, judge_model=judge_model, judge_max_calls=args.chunk_judge_max_calls,
-                    repair_enabled=True, repair_max_calls=args.chunk_repair_max_calls)
+                    repair_enabled=True, repair_max_calls=args.chunk_repair_max_calls,
+                    judge_mode=judge_mode)
                 result = {**run["evaluation"], "repair": run["repair"]}
+                if run.get("repair_skipped"):
+                    result["repair_skipped"] = run["repair_skipped"]
             else:
                 result = evaluate_chunk_quality(
                     args.chunk_evaluate, config.stage_output_dir / "synthesis" / "chunking" / "evaluation.json",
-                    config=config, judge_model=judge_model, max_calls=args.chunk_judge_max_calls)
+                    config=config, judge_model=judge_model, max_calls=args.chunk_judge_max_calls,
+                    judge_mode=judge_mode)
         except (ValueError, RuntimeError, OSError, KeyError, TypeError):
-            parser.error("Chunk evaluation failed; provide a valid chunk JSONL, compatible provider credentials, and an explicit judge model.")
+            parser.error("Chunk evaluation failed; check the chunk JSONL and judge mode. "
+                         "The LLM judge also needs configured provider credentials and an explicit judge model.")
         logger.info("chunk evaluation " + json.dumps({key: value for key, value in result.items() if key != "results"}))
         return 0
     quality_requests = [("metadata", args.metadata_quality_evaluate), ("qa", args.qa_quality_evaluate),
@@ -185,9 +193,11 @@ def main() -> int:
         parser.error("Metadata does not use the OCR connection test; use --metadata --dry-run to inspect its plan.")
     if args.llm_review and stage != "review":
         parser.error("--llm-review requires --review.")
-    if (args.chunk_judge_model is not None or args.chunk_judge_max_calls != 100) and not (
-            args.chunk_evaluate or selected_quality):
+    if (args.chunk_judge_model is not None or args.chunk_judge_max_calls != 100 or
+            args.chunk_judge_mode is not None) and not (args.chunk_evaluate or selected_quality):
         parser.error("Judge settings require a chunk or quality evaluation target.")
+    if args.chunk_judge_mode is not None and not args.chunk_evaluate:
+        parser.error("--chunk-judge-mode requires --chunk-evaluate.")
     paths = [Path(path) for path in args.paths]
     folder = args.folder or (INPUT_DIR if not paths else None)
     if folder:
