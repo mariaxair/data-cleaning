@@ -77,6 +77,15 @@ PROVIDER_PROFILES: dict[str, ProviderProfile] = {
         api_key_env="OCR_API_KEY",
         notes="Set a base URL and model; the key is read from OCR_API_KEY.",
     ),
+    "ollama": ProviderProfile(
+        id="ollama",
+        label="Ollama (local, text only)",
+        api_key_env="OLLAMA_API_KEY",
+        base_url="http://localhost:11434",
+        model="hf.co/unsloth/Qwen3.5-9B-GGUF:Q5_K_M",
+        notes="Native /api/chat, no API key. Text tasks only (metadata/synthesis), not OCR. "
+              "OLLAMA_NUM_CTX sets the context window (default 16384).",
+    ),
 }
 
 DEFAULT_PROVIDER = "heiyu"

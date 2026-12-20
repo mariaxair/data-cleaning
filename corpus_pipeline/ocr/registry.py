@@ -9,6 +9,7 @@ from .base import OCRAdapter
 from .google import GoogleAdapter
 from .heiyu import HeiyuAdapter
 from .mistral import MistralAdapter
+from .ollama import OllamaAdapter
 from .openai import OpenAIAdapter
 from .openai_compatible import OpenAICompatibleAdapter
 
@@ -22,6 +23,7 @@ _REGISTRY: dict[str, AdapterFactory] = {
     "google": GoogleAdapter,
     "mistral": MistralAdapter,
     "azure": AzureAdapter,
+    "ollama": OllamaAdapter,
 }
 
 

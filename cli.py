@@ -21,9 +21,21 @@ def main() -> int:
     parser.add_argument("--rules-report", type=Path, help="Write aggregated cleaning hit counters")
     parser.add_argument("--synthesize", action="store_true", help="Stage 3: synthesize QA from cleaned TXT/MD")
     parser.add_argument("--metadata", action="store_true", help="Discover evidence-backed metadata from cleaned TXT/MD")
+    parser.add_argument("--metadata-aps-jsonl", type=Path,
+                        help="Run the bounded APS metadata pilot on one-article-per-line JSONL")
+    parser.add_argument("--metadata-sample-size", type=int, default=100,
+                        help="APS pilot sample size (default: 100; no LLM calls in dry-run)")
+    parser.add_argument("--metadata-seed", type=int, default=0,
+                        help="APS pilot sampling seed (default: 0)")
     parser.add_argument("--metadata-llm", action="store_true", help="Enable configured metadata model calls")
     parser.add_argument("--metadata-model", help="Explicit text model for metadata extraction")
     parser.add_argument("--metadata-max-calls", type=int, help="Metadata model-call budget")
+    parser.add_argument("--metadata-timeout", type=float,
+                        help="APS pilot HTTP request timeout in seconds (does not guarantee provider availability)")
+    parser.add_argument("--metadata-lines", type=int, nargs="+",
+                        help="APS source line numbers to process instead of sampling")
+    parser.add_argument("--metadata-reuse-candidates", type=Path,
+                        help="Reuse matching APS candidate responses after evidence revalidation")
     parser.add_argument("--with-metadata", action="store_true", help="Attach existing metadata references to QA provenance")
     parser.add_argument("--metadata-evaluate", type=Path, help="Evaluate metadata against annotated reference JSONL")
     parser.add_argument("--screening-mode", choices=["legal", "automatic"],
@@ -103,6 +115,7 @@ def main() -> int:
     requested = [name for name, enabled in (
         ("synthesize", args.synthesize or args.discover_topics),
         ("metadata", args.metadata),
+        ("metadata-aps", args.metadata_aps_jsonl is not None),
         ("process-corpus", args.process_corpus), ("review", args.review)) if enabled]
     if not requested:
         requested = [name for name, enabled in (
@@ -112,18 +125,29 @@ def main() -> int:
     if len(requested) > 1:
         parser.error("Select one optional stage per invocation.")
     stage = requested[0] if requested else "extract"
-    if args.dry_run and stage not in {"synthesize", "metadata"}:
-        parser.error("--dry-run requires --synthesize or --metadata.")
+    if args.dry_run and stage not in {"synthesize", "metadata", "metadata-aps"}:
+        parser.error("--dry-run requires --synthesize or a metadata stage.")
     if (args.metadata_llm or args.metadata_model or args.metadata_max_calls is not None) and stage != "metadata":
-        parser.error("Metadata model settings require --metadata.")
+        if stage != "metadata-aps":
+            parser.error("Metadata model settings require a metadata stage.")
+    if stage == "metadata-aps" and (args.paths or args.folder):
+        parser.error("--metadata-aps-jsonl takes its input path directly; do not also pass paths or --folder.")
+    if stage != "metadata-aps" and args.metadata_sample_size != 100:
+        parser.error("--metadata-sample-size requires --metadata-aps-jsonl.")
+    if stage != "metadata-aps" and args.metadata_seed != 0:
+        parser.error("--metadata-seed requires --metadata-aps-jsonl.")
+    if stage != "metadata-aps" and args.metadata_timeout is not None:
+        parser.error("--metadata-timeout requires --metadata-aps-jsonl.")
+    if stage != "metadata-aps" and (args.metadata_lines is not None or args.metadata_reuse_candidates is not None):
+        parser.error("--metadata-lines and --metadata-reuse-candidates require --metadata-aps-jsonl.")
     if args.with_metadata and stage != "synthesize":
         parser.error("--with-metadata requires --synthesize.")
-    if args.test_connection and stage == "metadata":
-        parser.error("Metadata does not use the OCR connection test; use --metadata --dry-run to inspect its plan.")
+    if args.test_connection and stage in {"metadata", "metadata-aps"}:
+        parser.error("Metadata does not use the OCR connection test; use a metadata dry-run to inspect its plan.")
     if args.llm_review and stage != "review":
         parser.error("--llm-review requires --review.")
     paths = [Path(path) for path in args.paths]
-    folder = args.folder or (INPUT_DIR if not paths else None)
+    folder = None if stage == "metadata-aps" else (args.folder or (INPUT_DIR if not paths else None))
     if folder:
         extensions = {".jsonl"} if stage in {"process-corpus", "review"} else (
             {".txt", ".md"} if stage in {"synthesize", "metadata"} else {".pdf", ".txt", ".md", ".docx"})
@@ -134,7 +158,19 @@ def main() -> int:
         if not args.paths and not args.folder:
             return 0
     if not paths:
-        parser.error("Pass at least one file or use --folder.")
+        if stage != "metadata-aps":
+            parser.error("Pass at least one file or use --folder.")
+    if stage == "metadata-aps":
+        from corpus_pipeline.metadata.aps_jsonl import discover_aps_jsonl
+        try:
+            result = discover_aps_jsonl(args.metadata_aps_jsonl, config, dry_run=args.dry_run,
+                                        max_articles=args.metadata_sample_size, seed=args.metadata_seed,
+                                        timeout_s=args.metadata_timeout, source_lines=args.metadata_lines,
+                                        reuse_candidates=args.metadata_reuse_candidates)
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.error(str(exc))
+        logger.info("APS metadata pilot " + json.dumps(result, ensure_ascii=False))
+        return 1 if result.get("failed") else 0
     if stage == "metadata":
         from corpus_pipeline.metadata.runner import discover_metadata
         try:

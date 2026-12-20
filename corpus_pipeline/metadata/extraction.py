@@ -20,7 +20,8 @@ def metadata_prompt(text: str, chunk: dict, context: str = "") -> str:
                                context=json.dumps(context[:1000], ensure_ascii=False))
 
 
-def validate_observations(response: dict, text: str, start: int, end: int) -> list[MetadataObservation]:
+def validate_observations(response: dict, text: str, start: int, end: int, *,
+                          allow_inferred_values: bool = False) -> list[MetadataObservation]:
     """Unsupported values remain auditable; model confidence never bypasses evidence."""
     if not isinstance(response, dict) or not isinstance(response.get("observations"), list):
         raise ValueError("Metadata response must contain an observations array.")
@@ -87,7 +88,8 @@ def validate_observations(response: dict, text: str, start: int, end: int) -> li
                 continue
             observation.evidence.append(evidence)
         quotes = "\n".join(e.quote for e in observation.evidence)
-        if valid_type and value_type in {"string", "date", "date_range", "number"}:
+        if (valid_type and value_type in {"string", "date", "date_range", "number"}
+                and not (allow_inferred_values and observation.assertion == "inferred")):
             values = value if isinstance(value, list) else [str(value)]
             if any(v not in quotes for v in values):
                 errors.append("Value is not present verbatim in its evidence.")
