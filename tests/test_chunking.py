@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,8 +12,8 @@ import cli
 from config import PipelineConfig
 from corpus_pipeline.artifacts import read_jsonl, write_jsonl
 from corpus_pipeline.chunking.chunker import (
-    PAGE_PATTERN, Block, build_blocks, chunk_document, chunk_document_with_report,
-    document_id_for, extract_date, extract_title, build_header,
+    PAGE_PATTERN, build_header, chunk_document, chunk_document_with_report,
+    document_id_for, extract_date, extract_title,
 )
 from corpus_pipeline.chunking.embedder import (
     prefixed, resolve_style, truncate_to_dimensions,
@@ -23,7 +24,7 @@ from corpus_pipeline.chunking.runner import (
     chunk_paths, export_chunk_files, judge_chunk_files,
 )
 from corpus_pipeline.chunking.sentences import (
-    SentenceSegmenter, detect_language, estimate_tokens, split_sentences,
+    detect_language, estimate_tokens, split_sentences,
 )
 
 LAW = """LOI N 12-34 DU 15 MARS 2026
@@ -45,30 +46,6 @@ ARABIC = """قرار رقم 12-34 بتاريخ 15 مارس 2026
 المادة الثانية
 يقدم الطلب إلى الجهة المختصة للفصل فيه؛ وفي حالة الرفض يكون التسبيب مكتوبًا.
 """
-
-
-class FakeEmbedder:
-    """Topic-keyed deterministic vectors: alpha blocks cluster, beta blocks cluster."""
-
-    model_name = "FAKE-TOPIC"
-
-    def __init__(self):
-        self.calls = 0
-
-    def encode(self, texts, *, purpose="passage"):
-        self.calls += 1
-        vectors = []
-        for text in texts:
-            words = text.lower().split()
-            first = words[0] if words else ""
-            if first.startswith("alpha"):
-                vector = [0.743, 0.669, 0.0, 0.0]
-            elif first.startswith("beta"):
-                vector = [0.0, 0.0, 0.743, 0.669]
-            else:
-                vector = [0.5, 0.5, 0.5, 0.5]
-            vectors.append(vector)
-        return vectors
 
 
 class FakeGeneration:
@@ -171,38 +148,13 @@ def test_truncate_to_dimensions_renormalises() -> None:
     assert truncate_to_dimensions(vector, 8) == vector
 
 
-# --- blocks and structure ------------------------------------------------------------
+# --- structure and provenance (the canonical plan materialised into Chunks) -------------
 
-def test_build_blocks_classifies_markers_headings_articles() -> None:
-    text = "--- Page 1 ---\n\nLOI DE TEST\n\nArticle 1\nPremier article.\n\n" \
-           "--- Page 2 ---\n\nArticle 2\nDeuxieme article."
-    blocks = build_blocks(text, max_tokens=600)
-    kinds = [block.kind for block in blocks]
-    assert kinds == ["marker", "heading", "article", "paragraph",
-                     "marker", "article", "paragraph"]
-    assert blocks[0].pages == [1]
-    assert blocks[2].section == "Article 1"
-    assert blocks[5].pages == [2]
-    assert blocks[2].text.startswith("Article 1")
-    assert blocks[5].text.startswith("Article 2")
-
-
-def test_build_blocks_refragments_oversized_paragraph() -> None:
-    sentences = [" Phrase numero " + str(i) + " avec suffisamment de mots pour exister."
-                 for i in range(30)]
-    text = "TITRE DU DOCUMENT\n\n" + "".join(sentences)
-    blocks = build_blocks(text, max_tokens=25)
-    assert len(blocks) > 1
-    assert all(block.tokens <= 25 + 12 for block in blocks if block.kind != "marker")
-    # Every fragment stays within the source text.
-    joined = "".join(block.text for block in blocks if block.kind == "paragraph")
-    assert "Phrase numero 0" in joined and "Phrase numero 29" in joined
-
-
-def test_chunk_document_never_splits_inside_a_page_marker() -> None:
+def test_chunk_document_never_splits_inside_a_page_marker(tmp_path) -> None:
     text = (LAW + "\n\n--- Page 2 ---\n\n" + ARABIC.replace("قرار رقم 12-34 بتاريخ 15 مارس 2026",
             "تكملة القانون. " * 40))
-    chunks = chunk_document(text, "law.txt", min_tokens=40, max_tokens=120)
+    chunks = chunk_document(text, "law.txt", config=make_config(tmp_path),
+                            min_tokens=40, max_tokens=200, semantic=False)
     assert len(chunks) > 1
     for chunk in chunks:
         for match in PAGE_PATTERN.finditer(text):
@@ -213,9 +165,10 @@ def test_chunk_document_never_splits_inside_a_page_marker() -> None:
                 assert text[match.start():match.end()].strip() == match.group().strip()
 
 
-def test_chunk_document_offsets_and_headers_are_exact() -> None:
+def test_chunk_document_offsets_and_headers_are_exact(tmp_path) -> None:
     # The whole document is below min_tokens, so it stays one chunk.
-    chunks = chunk_document(LAW, "loi.txt", min_tokens=200, max_tokens=600)
+    chunks = chunk_document(LAW, "loi.txt", config=make_config(tmp_path),
+                            min_tokens=200, max_tokens=600, semantic=False)
     assert len(chunks) == 1
     chunk = chunks[0]
     assert chunk.text == LAW[chunk.offset_start:chunk.offset_end]
@@ -230,7 +183,8 @@ def test_chunk_document_offsets_and_headers_are_exact() -> None:
     assert "[Date] 15 MARS 2026" in chunk.header
     assert chunk.document_id == document_id_for(LAW)
     assert chunk.source_sha256 == hashlib.sha256(LAW.encode("utf-8")).hexdigest()
-    assert chunk.segmentation == "unused"  # no oversized block ever re-fragmented
+    # Integrity planning ran (semantic disabled), so the planner is recorded.
+    assert chunk.segmentation == "integrity"
 
 
 def test_extract_title_and_date_fallbacks() -> None:
@@ -239,93 +193,91 @@ def test_extract_title_and_date_fallbacks() -> None:
     assert extract_date("Rapport du 2026-01-05 officialisé.") == "2026-01-05"
 
 
-def test_semantic_valleys_split_between_topics() -> None:
+def test_semantic_boundaries_come_from_the_chunker_proposal(tmp_path) -> None:
     alpha = ("alpha bloc complet avec plusieurs phrases pour atteindre la taille minimale "
-             "et tester le decoupeur semantique. ")
+             "et tester le decoupeur semantique. ") * 3
     beta = ("beta autre sujet entierement different avec plusieurs phrases pour atteindre la "
-            "taille minimale et tester le decoupeur. ")
-    text = "LOI DE TEST\n\n" + "\n\n".join([alpha] * 2 + [beta] * 2)
-    chunks = chunk_document(text, "topics.txt", min_tokens=40, max_tokens=200,
-                            embedder=FakeEmbedder(), thresholds={"default": 0.55})
-    assert len(chunks) == 2
-    assert "alpha" in chunks[0].text and "beta" not in chunks[0].text
-    assert "beta" in chunks[1].text
-    assert "semantic" in {chunk.boundary for chunk in chunks}
+            "taille minimale et tester le decoupeur. ") * 3
+    text = "LOI DE TEST\n\n" + alpha + "\n" + beta
+
+    class Half:
+        """Tiles every section in two; the first half closes mid-section."""
+
+        def chunk(self, source):
+            middle = len(source) // 2
+            return [SimpleNamespace(start_index=0, end_index=middle, text=source[:middle], token_count=10),
+                    SimpleNamespace(start_index=middle, end_index=len(source), text=source[middle:], token_count=10)]
+
+    chunks, report = chunk_document_with_report(
+        text, "topics.txt", config=make_config(tmp_path), min_tokens=40, max_tokens=200,
+        chunker=Half(), semantic=True)
+    assert report.chunker == "chonkie_semantic_1.7.0" and report.segmentation == "chonkie"
+    # The first half closes mid-section (semantic); the second ends the source (structure).
+    assert [chunk.boundary for chunk in chunks] == ["semantic", "structure"]
+    assert "".join(chunk.text for chunk in chunks) == text
 
 
-def test_undersized_tail_merges_into_previous() -> None:
+def test_injected_chunker_report_is_canonical(tmp_path) -> None:
+    class Whole:
+        def chunk(self, source):
+            return [SimpleNamespace(start_index=0, end_index=len(source), text=source, token_count=10)]
+
+    _, report = chunk_document_with_report(
+        LAW, "loi.txt", config=make_config(tmp_path), min_tokens=200, max_tokens=600,
+        chunker=Whole(), semantic=True)
+    assert report.chunker == "chonkie_semantic_1.7.0" and report.segmentation == "chonkie"
+    assert report.semantic and report.semantic_reason == ""
+    assert report.embedder is None  # the runner fills it from the built embedder's policy
+    assert set(report.boundaries) == {"structure"}  # every span closes at a section end
+
+
+def test_undersized_tail_merges_into_previous(tmp_path) -> None:
     body = ("Il traite des donnees personnelles et les mesures de securite associees. ") * 12
-    text = f"LOI DE TEST\n\n{body}\n\nFin."
-    chunks = chunk_document(text, "tail.txt", min_tokens=40, max_tokens=600)
+    text = f"{body}\n\nFin."
+
+    class LongThenShort:
+        """Tiles each section: a long first span and an undersized four-character tail."""
+
+        def chunk(self, source):
+            middle = len(source) - 4
+            return [SimpleNamespace(start_index=0, end_index=middle, text=source[:middle], token_count=200),
+                    SimpleNamespace(start_index=middle, end_index=len(source), text=source[middle:], token_count=1)]
+
+    chunks = chunk_document(text, "tail.txt", config=make_config(tmp_path),
+                            min_tokens=40, max_tokens=600, chunker=LongThenShort(), semantic=True)
     assert len(chunks) == 1
     assert chunks[0].text.endswith("Fin.")
     assert chunks[0].text == text[chunks[0].offset_start:chunks[0].offset_end]
 
 
-# --- boundary kinds, degraded flags, per-language valleys ----------------------------
+# --- boundary kinds and degraded flags -----------------------------------------------
 
-def test_oversized_sentence_hard_split_is_degraded() -> None:
-    # One sentence with no terminator at all: word-level cut, flagged degraded.
-    text = "LOI DE TEST\n\n" + ("mot sans fin " * 200)
-    chunks = chunk_document(text, "longue.txt", min_tokens=40, max_tokens=100)
+def test_oversized_sentence_hard_split_is_degraded(tmp_path) -> None:
+    # One stream with no delimiter at all: every integrity cut is forced, and
+    # a forced cut is a degraded boundary whatever closed it.
+    text = "motsansfinlong" * 300
+    chunks = chunk_document(text, "longue.txt", config=make_config(tmp_path),
+                            min_tokens=20, max_tokens=100, semantic=False)
     assert len(chunks) > 1
-    assert all(chunk.degraded for chunk in chunks)
-    assert {chunk.boundary for chunk in chunks} <= {"degraded"}
+    # Every mid-stream cut is forced (degraded); only the span that reaches the
+    # source end is not, and it closes the source.
+    assert all(chunk.degraded for chunk in chunks[:-1])
+    assert chunks[-1].offset_end == len(text)
+    assert {chunk.boundary for chunk in chunks} <= {"degraded", "structure"}
 
 
-def test_report_segmentation_reason_when_segmenter_disabled() -> None:
+def test_report_records_disabled_semantics_and_integrity_planner(tmp_path) -> None:
     sentences = [" Phrase numero " + str(i) + " avec suffisamment de mots pour exister."
                  for i in range(30)]
     text = "TITRE DU DOCUMENT\n\n" + "".join(sentences)
     _, report = chunk_document_with_report(
-        text, "frag.txt", min_tokens=20, max_tokens=40, semantic=False,
-        segmenter=SentenceSegmenter(model_name=""))
-    assert report.segmentation == "deterministic"
-    assert report.segmentation_reason == "segmenter disabled"
+        text, "frag.txt", config=make_config(tmp_path), min_tokens=20, max_tokens=40,
+        semantic=False)
+    assert report.segmentation == "integrity"
+    assert "disabled" in report.segmentation_reason.lower()
     assert report.semantic is False and report.semantic_reason == "disabled"
-    assert report.degraded_chunks == report.chunks
-
-
-def test_sat_segmenter_used_when_available(monkeypatch) -> None:
-    from types import SimpleNamespace
-
-    class FakeSaT:
-        @classmethod
-        def from_pretrained(cls, name):
-            return cls()
-
-        @staticmethod
-        def segment(text):
-            # Exact substrings of the source, one per sentence.
-            return re.findall(r"[^.]*\.", text)
-
-    monkeypatch.setitem(sys.modules, "wtpsplit", SimpleNamespace(SaT=FakeSaT))
-    sentences = [" Phrase numero " + str(i) + " avec suffisamment de mots pour exister."
-                 for i in range(20)]
-    text = "TITRE DU DOCUMENT\n\n" + "".join(sentences)
-    _, report = chunk_document_with_report(
-        text, "frag.txt", min_tokens=20, max_tokens=60, semantic=False,
-        segmenter=SentenceSegmenter())
-    assert report.segmentation == "sat"
-    assert report.segmentation_reason == ""
-
-
-def test_valley_thresholds_are_per_language() -> None:
-    from corpus_pipeline.chunking.chunker import _valley_breaks
-
-    blocks = [
-        Block("alpha principe français un deux trois quatre", 0, 45, "paragraph"),
-        Block("beta principe français un deux trois quatre", 46, 91, "paragraph"),
-        Block("alpha english words here now", 92, 115, "paragraph"),
-        Block("beta english words here now", 116, 139, "paragraph"),
-    ]
-    embedder = FakeEmbedder()
-    # fr pair: cosine 0 under a 0.9 fr threshold -> break; unknown pair under
-    # the 0.5 default -> break; under a 0.0 default -> no break.
-    strict = _valley_breaks(blocks, embedder, {"fr": 0.9, "default": 0.5})
-    lenient = _valley_breaks(blocks, embedder, {"fr": 0.9, "default": 0.0})
-    assert strict == {1, 2, 3}
-    assert lenient == {1, 2}
+    assert report.chunker == "paragraph_recursive"
+    assert report.degraded_chunks <= report.chunks
 
 
 # --- runner: chunk_paths, contextualization, judge, export -----------------------------
@@ -333,13 +285,13 @@ def test_valley_thresholds_are_per_language() -> None:
 def test_chunk_paths_writes_chunks_and_summary(tmp_path) -> None:
     source = tmp_path / "loi.txt"
     source.write_text(LAW + "\n\n" + ARABIC, encoding="utf-8")
-    config = make_config(tmp_path)
+    config = make_config(tmp_path, chunk_max_tokens=200, chunk_min_tokens=20)
     summary = chunk_paths([source], config, semantic=False)
     assert summary["documents"] == 1
     assert summary["chunks"] >= 2
     assert summary["embedder"] == "disabled"
     assert summary["embedder_policy"] is None
-    assert summary["valley_thresholds"]["default"] == 0.55
+    assert summary["chunker"] == "paragraph_recursive"
     records = read_jsonl(config.stage_output_dir / "chunking/chunks.jsonl")
     assert len(records) == summary["chunks"]
     source_text = LAW + "\n\n" + ARABIC
@@ -347,7 +299,7 @@ def test_chunk_paths_writes_chunks_and_summary(tmp_path) -> None:
     for record in records:
         assert record["text"] == source_text[record["offset_start"]:record["offset_end"]]
         assert record["source_sha256"] == hashlib.sha256(source_text.encode("utf-8")).hexdigest()
-    assert summary["files"][0]["segmentation"] in {"sat", "deterministic", "unused"}
+    assert summary["files"][0]["segmentation"] == "integrity"
     assert (config.stage_output_dir / "chunking/chunking-summary.json").is_file()
 
 

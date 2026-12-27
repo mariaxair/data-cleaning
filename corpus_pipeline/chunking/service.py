@@ -111,8 +111,11 @@ def recursive_spans_detailed(text: str, max_chars: int, max_tokens: int) -> list
 
     A span that reaches its bound without finding any delimiter in its second
     half is ``forced``: the cut lands mid-stream and is reported as degraded.
+    A cut never falls inside a page-marker line: markers carry page provenance,
+    so a boundary touching one is pushed past its end.
     """
     spans: list[Span] = []
+    markers = [(match.start(), match.end()) for match in PAGE_PATTERN.finditer(text)]
     start = 0
     while start < len(text):
         end = start
@@ -132,6 +135,10 @@ def recursive_spans_detailed(text: str, max_chars: int, max_tokens: int) -> list
                     end = found + len(separator)
                     break
             forced = found < 0
+        for marker_start, marker_end in markers:
+            if marker_start < end < marker_end:
+                end = marker_end
+                break
         spans.append(Span(start, end, None, forced=forced))
         start = end
     return spans
