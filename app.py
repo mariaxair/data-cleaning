@@ -1,1612 +1,969 @@
-"""Gradio GUI for extraction, optional training stages, and benchmarks."""
+"""Interface Streamlit du pipeline de corpus (français).
 
-import os
-import math
-import queue
-import threading
-import time
+UI mince au-dessus de ``services.py`` : aucune logique métier ici. Navigation
+par radio dans la barre latérale ; chaque écran a une action primaire, sépare
+entrée / dry-run / exécution réelle / sorties, et stocke son résultat sous une
+clé stable ``result:*`` dans ``session_state`` : un simple rerun (réactivation
+d'un widget, changement de page) ne relance jamais une étape.
+
+Les dix chemins d'entrée suggérés vivent dans la barre latérale ( widgets
+globaux, pré-remplis depuis la racine de sortie) ; les pages les lisent sans
+les ré-enregistrer, donc une clé de widget n'apparaît jamais deux fois.
+
+Lancement : ``streamlit run app.py``.
+"""
+
+import json
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
-import gradio as gr
+import pandas as pd
+import streamlit as st
 
-from config import DEFAULT_PROVIDER, LOG_LEVEL, PipelineConfig, provider_choices, provider_profile
-from corpus_pipeline.logging_utils import configure_logging
-from corpus_pipeline.ocr.registry import create_adapter
-from corpus_pipeline.processor import process_batch
+import services
+from services import (
+    EMBEDDING_PRESETS,
+    GENERATION_DEFAULT,
+    GENERATION_PROVIDERS,
+    MANUAL_OVERRIDES_DEFAULT,
+    STAGE_OUTPUT_DEFAULT,
+    STAGE_SETTINGS,
+    _DEFAULTS,
+    _generation_defaults,
+    _provider_defaults,
+    _setting_default,
+    _test_connection,
+)
+from config import DEFAULT_PROVIDER, provider_choices
 from corpus_pipeline.metadata.chunking import NEURAL_SUPPORTED_MODELS
 
-configure_logging(LOG_LEVEL)
-
-_DEFAULTS = PipelineConfig()
-STAGE_OUTPUT_DEFAULT = "data"  # GUI root; legacy CLI defaults are unchanged.
-BENCHMARK_DIR_DEFAULT = str(_DEFAULTS.benchmark_dir)
-REFERENCE_DIR_DEFAULT = str(_DEFAULTS.benchmark_reference_dir)
-MANUAL_OVERRIDES_DEFAULT = str(_DEFAULTS.manual_overrides_path or "")
-LIVE_LOG_LINES = 400
-EMBEDDING_PRESETS = [
-    "local://Qwen/Qwen3-Embedding-8B",
-    "minishlab/potion-base-8M",
-    "minishlab/potion-multilingual-128M",
+NAV_PAGES = [
+    "Vue d'ensemble",
+    "Importer / OCR",
+    "Nettoyer",
+    "Préparer les contenus",
+    "Contrôler",
+    "Exporter",
+    "Qualité & paramètres avancés",
 ]
 
-# Malformed JSONL records raise KeyError/TypeError/AttributeError from stage internals;
-# report those as stage failures instead of letting the GUI event crash.
-STAGE_ERRORS = (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError)
+BENCHMARK_HEADERS = [
+    "Provider", "Modèle", "Documents", "Avec référence", "Pages OCR", "Tentatives OCR",
+    "Taux d'échec", "Pages/min", "Durée moyenne (s)", "Ratio valide",
+    "CER", "Précision CER", "Rappel CER", "F1 CER", "WER",
+    "CER brut", "Gain CER",
+]
 
-# Only these providers expose an OpenAI-compatible text endpoint for stages 3 and 5.
-GENERATION_PROVIDER_IDS = {"basalt", "openai_compatible"}
-GENERATION_PROVIDERS = [choice for choice in provider_choices() if choice[1] in GENERATION_PROVIDER_IDS]
-GENERATION_DEFAULT = (
-    DEFAULT_PROVIDER if DEFAULT_PROVIDER in GENERATION_PROVIDER_IDS
-    else GENERATION_PROVIDERS[0][1]
-)
-
-# Advanced settings are grouped by the stage that consumes them. The defaults
-# come from PipelineConfig (and therefore still honor .env); GUI edits only
-# override the current run.
-STAGE_SETTINGS = {
-    "generation": [
-        ("ocr_timeout_s", "int", "Request timeout (seconds)"),
-        ("ocr_max_retries", "nonnegative_int", "HTTP retry attempts"),
-        ("ocr_retry_base_s", "float", "Initial retry delay (seconds)"),
-        ("synthesis_timeout_s", "int", "Text generation timeout (seconds)"),
-        ("synthesis_reasoning_effort", "text", "Reasoning effort hint (empty = server default)"),
-    ],
-    "chunking": [
-        ("chunk_min_tokens", "int", "Minimum chunk tokens"),
-        ("chunk_max_tokens", "int", "Maximum chunk tokens"),
-        ("chunk_semantic", "bool", "Semantic boundaries (local embedder)"),
-        ("chunk_similarity_threshold", "float", "Valley threshold (shared default)"),
-        ("chunk_similarity_threshold_ar", "float", "Valley threshold (Arabic)"),
-        ("chunk_similarity_threshold_fr", "float", "Valley threshold (French)"),
-        ("chunk_similarity_threshold_en", "float", "Valley threshold (English)"),
-        ("chunk_contextualize", "bool", "Contextualize chunks (local generation model)"),
-        ("chunk_concurrency", "int", "File concurrency"),
-        ("chunk_judge_batch_size", "int", "Judge batch size"),
-        ("chunk_judge_sample_size", "int", "Judge sample size (0 = every chunk)"),
-        ("sentence_segmenter_model", "text", "Sentence segmenter model (empty = deterministic)"),
-        ("local_embedding_model", "text", "Local embedding model"),
-        ("local_embedding_style", "text", "Embedding prefix style (auto/e5/qwen3)"),
-        ("embedding_dimensions", "int", "Embedding dimensions (MRL target)"),
-        ("embedding_device", "text", "Embedding device (auto/cuda/cpu)"),
-        ("embedding_batch_size", "int", "Embedding batch size"),
-    ],
-    "benchmarks": [
-        ("benchmark_dir", "path", "Benchmark history folder"),
-        ("benchmark_reference_dir", "path", "Corrected reference text folder"),
-    ],
-    "extract": [
-        ("output_dir", "path", "Extraction output folder"),
-        ("cache_db", "path", "OCR cache database"),
-        ("include_page_markers", "bool", "Include page markers in extracted text"),
-        ("page_marker_template", "text", "Page marker template (use {page} for the page number)"),
-        ("languages", "languages", "OCR language hints"),
-        ("semantic_rules_enabled", "bool", "Apply deterministic text corrections"),
-        ("rules_data_path", "path", "Correction rules file"),
-        ("wrong_words_path", "path", "Word corrections file"),
-        ("render_dpi", "int", "PDF render DPI"),
-        ("ocr_timeout_s", "int", "OCR request timeout (seconds)"),
-        ("ocr_max_retries", "nonnegative_int", "OCR retry attempts"),
-        ("ocr_retry_base_s", "float", "Retry delay (seconds)"),
-        ("min_extracted_chars", "nonnegative_int", "Minimum extracted characters before OCR"),
-        ("min_valid_char_ratio", "float01", "Minimum valid-character ratio"),
-        ("full_page_image_ratio", "float01", "Full-page image threshold"),
-        ("benchmark_enabled", "bool", "Save extraction benchmark metrics"),
-        ("benchmark_strip_diacritics", "bool", "Ignore Arabic diacritics in comparison"),
-        ("benchmark_unify_alef", "bool", "Unify Alef variants in comparison"),
-        ("benchmark_unify_ya", "bool", "Unify Ya variants in comparison"),
-        ("benchmark_max_eval_chars", "int", "Maximum benchmark characters per document"),
-    ],
-    "synthesis": [
-        ("synthesis_language", "text", "Generated QA language"),
-        ("synthesis_concurrency", "int", "QA units generated concurrently"),
-        ("synthesis_max_attempts", "int", "Attempts per QA unit"),
-        ("synthesis_max_tokens", "int", "Maximum generation tokens"),
-        ("topic_sample_chars", "int", "Characters sampled per document"),
-        ("topic_group_batch_size", "int", "Existing theme groups compared per request"),
-        ("topic_similarity_threshold", "float01", "Theme similarity threshold"),
-        ("general_chunk_chars", "int", "Text chunk size (characters)"),
-        ("article_group_size", "choice_int:2|3|4", "Articles per QA unit"),
-        ("min_article_chars", "int", "Minimum article length"),
-        ("screening_path", "path", "Screening rules file"),
-        ("synthesis_metadata_enabled", "bool", "Attach metadata references to QA provenance"),
-    ],
-    "metadata": [
-        ("metadata_semantic_threshold", "float01", "Semantic boundary threshold"),
-        ("metadata_chunk_tokens", "int", "Maximum tokens per semantic chunk"),
-        ("metadata_chunk_chars", "int", "Maximum characters per chunk"),
-        ("metadata_similarity_window", "int", "Semantic similarity window"),
-        ("metadata_delimiters", "delimiters", "Sentence delimiters (one per line; use \\n\\n for blank line)"),
-        ("metadata_include_delim", "choice:prev|next", "Keep delimiter with previous or next chunk"),
-        ("metadata_max_attempts", "int", "Metadata extraction attempts"),
-        ("metadata_max_tokens", "int", "Maximum metadata response tokens"),
-        ("metadata_match_threshold", "float01", "Field match threshold"),
-        ("metadata_match_margin", "float01", "Minimum field-match margin"),
-        ("metadata_promotion_documents", "int", "Documents required to promote a field"),
-        ("metadata_min_confidence", "float01", "Minimum confidence for field promotion"),
-    ],
-    "metadata_chunking": [
-        ("metadata_semantic_threshold", "float01", "Semantic boundary threshold"),
-        ("metadata_chunk_tokens", "int", "Maximum tokens per chunk"),
-        ("metadata_chunk_chars", "int", "Maximum characters per chunk"),
-        ("metadata_similarity_window", "int", "Semantic similarity window"),
-        ("metadata_delimiters", "delimiters", "Sentence delimiters (one per line; use \\n\\n for blank line)"),
-        ("metadata_include_delim", "choice:prev|next", "Keep delimiter with previous or next chunk"),
-    ],
-    "metadata_extraction": [
-        ("metadata_max_attempts", "int", "Metadata extraction attempts"),
-        ("metadata_max_tokens", "int", "Maximum metadata response tokens"),
-        ("metadata_match_threshold", "float01", "Field match threshold"),
-        ("metadata_match_margin", "float01", "Minimum field-match margin"),
-        ("metadata_promotion_documents", "int", "Documents required to promote a field"),
-        ("metadata_min_confidence", "float01", "Minimum confidence for field promotion"),
-    ],
-    "governance": [
-        ("language_mixing_threshold", "float01", "Language mixing threshold"),
-        ("dialect_backend", "choice:lexicon|marbert", "Dialect detection method"),
-        ("dialect_model_path", "optional_path", "Dialect model path (for model method)"),
-        ("dialect_lexicon_path", "path", "Dialect lexicon file"),
-        ("dialect_pass_threshold", "float01", "Dialect pass threshold"),
-        ("dialect_intercept_threshold", "float01", "Dialect interception threshold"),
-        ("dialect_degraded_intercept_threshold", "float01", "Degraded-model interception threshold"),
-        ("dialect_validated", "bool", "Mark dialect model as validated"),
-    ],
-    "review": [
-        ("review_max_attempts", "nonnegative_int", "Maximum targeted repair attempts"),
-        ("synthesis_max_tokens", "int", "Maximum review / repair response tokens"),
-    ],
-    "evaluation": [
-        ("metadata_eval_min_precision", "float01", "Evaluation minimum precision"),
-        ("metadata_eval_min_recall", "float01", "Evaluation minimum recall"),
-        ("metadata_eval_min_examples", "int", "Evaluation minimum examples"),
-    ],
-    "chunk_repair": [
-        ("chunk_repair_enabled", "bool", "Repair defective chunk boundaries after evaluation"),
-        ("chunk_repair_max_calls", "nonnegative_int", "Additional repair / re-evaluation calls"),
-    ],
+ARTIFACT_FILES = {
+    "Chunks originaux": "chunks.jsonl",
+    "Chunks avec renvois": "chunks-referred.jsonl",
+    "Chunks réparés": "chunks-repaired.jsonl",
 }
 
-# The OCR tab exposes only settings used before Cleaning. The legacy extract
-# schema remains available to existing callback callers.
-STAGE_SETTINGS["ocr"] = [item for item in STAGE_SETTINGS["extract"] if item[0] not in {
-    "output_dir", "semantic_rules_enabled", "rules_data_path", "wrong_words_path"}]
-STAGE_SETTINGS["cleaning"] = [item for item in STAGE_SETTINGS["extract"] if item[0] in {
-    "languages", "include_page_markers", "page_marker_template", "semantic_rules_enabled",
-    "rules_data_path", "wrong_words_path"}]
-STAGE_SETTINGS["agents"] = [item for item in STAGE_SETTINGS["synthesis"] if item[0] in {
-    "synthesis_language", "synthesis_concurrency", "synthesis_max_attempts", "synthesis_max_tokens",
-    "min_article_chars"}]
+CHUNKER_LABELS = {
+    "recursive": "Découpage récursif déterministe",
+    "semantic": "Chonkie SemanticChunker",
+    "neural": "Chonkie NeuralChunker",
+}
+
+LANGUAGE_LABELS = {"ar": "Arabe", "fr": "Français", "en": "Anglais"}
+
+MAX_PREVIEW_CHARS = 20_000
 
 
-def _setting_default(config: PipelineConfig, name: str, kind: str) -> Any:
-    value = getattr(config, name)
-    if kind == "delimiters":
-        return "\n".join(item.replace("\n", "\\n") for item in value)
-    if kind == "languages":
-        return value
-    if kind == "optional_path":
-        return str(value) if value is not None else ""
-    return str(value) if kind == "path" and value is not None else value
+# ---------------------------------------------------------------------------
+# Synchronisation du session state (suggestions, provider, artifact)
+# ---------------------------------------------------------------------------
+
+def _suggested_paths(root: Path) -> dict[str, str]:
+    """Input paths suggested from the stage root; the user may override each."""
+    return {
+        "clean_folder": str(root / "ocr"),
+        "prep_folder": str(root / "cleaning"),
+        "gov_path": str(root / "synthesis" / "qa.jsonl"),
+        "rev_path": str(root / "governance" / "pass.jsonl"),
+        "corpus_path": str(root / "review" / "accepted.jsonl"),
+        "chunk_eval_path": str(root / "synthesis" / "chunking" / "chunks.jsonl"),
+        "meta_quality_path": str(root / "synthesis" / "metadata" / "documents.jsonl"),
+        "qa_quality_path": str(root / "synthesis" / "qa.jsonl"),
+        "review_quality_path": str(root / "review" / "audit.jsonl"),
+    }
 
 
-def _setting_controls(stage: str, *, title: str = "Advanced pipeline settings",
-                      visibility: dict[str, bool] | None = None) -> list[Any]:
-    """Create an advanced-settings panel and return its controls in schema order."""
-    controls = []
-    with gr.Accordion(title, open=False):
+def _sync_session() -> None:
+    """Run once per rerun: suggestions follow the stage root, provider defaults
+    reload on provider change, and the agent chunk selection drives prep_path."""
+    state = st.session_state
+    state.setdefault("nav", NAV_PAGES[0])
+    state.setdefault("stage_root", STAGE_OUTPUT_DEFAULT)
+
+    root_text = str(state.get("stage_root") or "").strip() or STAGE_OUTPUT_DEFAULT
+    root = Path(root_text).expanduser()
+    if state.get("_root_applied") != str(root):
+        state["_root_applied"] = str(root)
+        for key, value in _suggested_paths(root).items():
+            state[key] = value
+
+    artifact = str(state.get("prep_artifact", "Chunks originaux"))
+    if state.get("_artifact_applied") != artifact:
+        state["_artifact_applied"] = artifact
+        name = ARTIFACT_FILES.get(artifact)
+        if name:
+            state["prep_path"] = str(root / "synthesis" / "chunking" / name)
+
+    provider = str(state.get("ocr_provider", DEFAULT_PROVIDER) or DEFAULT_PROVIDER)
+    if state.get("_provider_applied") != provider:
+        state["_provider_applied"] = provider
+        base_url, model, _key, status = _provider_defaults(provider)
+        state["ocr_base_url"] = base_url
+        state["ocr_model"] = model
+        state["ocr_key_status"] = status
+
+    generation = str(state.get("gen_provider", GENERATION_DEFAULT) or GENERATION_DEFAULT)
+    if state.get("_generation_applied") != generation:
+        state["_generation_applied"] = generation
+        base_url, model, _key, status = _generation_defaults(generation)
+        state["gen_base_url"] = base_url
+        state["gen_model"] = model
+        state["gen_key_status"] = status
+
+
+def _text(key: str, default: str = "") -> str:
+    return str(st.session_state.get(key) or "").strip() or default
+
+
+def _flag(key: str, default: bool = False) -> bool:
+    return bool(st.session_state.get(key, default))
+
+
+# ---------------------------------------------------------------------------
+# Panneaux de réglages avancés (schémas STAGE_SETTINGS, clés préfixées)
+# ---------------------------------------------------------------------------
+
+def _settings_panel(stage: str, prefix: str, title: str,
+                    visibility: dict[str, bool] | None = None) -> None:
+    """Render one advanced-settings panel; widgets keep stable prefixed keys."""
+    state = st.session_state
+    with st.expander(title):
         for name, kind, label in STAGE_SETTINGS[stage]:
-            value = _setting_default(_DEFAULTS, name, kind)
-            visible = (visibility or {}).get(name, True)
-            if kind == "bool":
-                control = gr.Checkbox(label=label, value=value, visible=visible)
-            elif kind in {"int", "nonnegative_int"}:
-                control = gr.Number(label=label, value=value, precision=0, minimum=1 if kind == "int" else 0,
-                                    visible=visible)
-            elif kind in {"float", "float01"}:
-                control = gr.Number(label=label, value=value, minimum=0, maximum=1 if kind == "float01" else None,
-                                     visible=visible)
-            elif kind.startswith(("choice:", "choice_int:")):
-                choices = kind.split(":", 1)[1].split("|")
-                if kind.startswith("choice_int:"):
-                    choices = [int(item) for item in choices]
-                control = gr.Dropdown(choices=choices, value=value, label=label, visible=visible)
-            elif kind == "languages":
-                control = gr.Dropdown(multiselect=True, allow_custom_value=True,
-                    choices=[("Arabic", "ar"), ("French", "fr"), ("English", "en")],
-                    value=value, label=label, visible=visible)
-            else:
-                control = gr.Textbox(label=label, value=value, visible=visible)
-            controls.append(control)
-    return controls
+            state.setdefault(f"{prefix}::{name}", _setting_default(_DEFAULTS, name, kind))
+        for name, kind, label in STAGE_SETTINGS[stage]:
+            if visibility is not None and not visibility.get(name, True):
+                continue
+            _setting_control(name, kind, label, f"{prefix}::{name}")
 
 
-def _apply_stage_settings(config: PipelineConfig, stage: str, values: tuple[Any, ...]) -> None:
-    """Apply GUI settings to one run without modifying process environment."""
-    if not values:
+def _setting_control(name: str, kind: str, label: str, key: str) -> None:
+    value = st.session_state[key]
+    if kind == "bool":
+        st.checkbox(label, key=key)
+    elif kind in {"int", "nonnegative_int"}:
+        st.number_input(label, key=key, value=value, step=1,
+                        min_value=1 if kind == "int" else 0)
+    elif kind in {"float", "float01"}:
+        st.number_input(label, key=key, value=value, step=0.05, min_value=0.0,
+                        max_value=1.0 if kind == "float01" else None, format="%.3f")
+    elif kind.startswith(("choice:", "choice_int:")):
+        choices = kind.split(":", 1)[1].split("|")
+        if kind.startswith("choice_int:"):
+            choices = [int(choice) for choice in choices]
+        st.selectbox(label, choices, key=key, format_func=str)
+    elif kind == "languages":
+        st.multiselect(label, options=list(LANGUAGE_LABELS), key=key,
+                       format_func=LANGUAGE_LABELS.__getitem__)
+    elif kind == "delimiters":
+        st.text_area(label, key=key, value=value, height=90)
+    else:  # path / optional_path / text
+        st.text_input(label, key=key, value=value)
+
+
+def _settings_values(stage: str, prefix: str) -> tuple:
+    """Values in schema order, read back from session state (panel rendered
+    earlier in the same rerun, or defaults when the panel was never shown)."""
+    return tuple(st.session_state.get(f"{prefix}::{name}", _setting_default(_DEFAULTS, name, kind))
+                 for name, kind, _label in STAGE_SETTINGS[stage])
+
+
+# ---------------------------------------------------------------------------
+# Rendus partagés
+# ---------------------------------------------------------------------------
+
+def _french_count(count: int, singular: str, plural: str) -> str:
+    return f"{count} {singular if count == 1 else plural}"
+
+
+def _table(rows, headers) -> "pd.DataFrame":
+    """List-of-lists as a labelled DataFrame; st.dataframe has no columns kwarg."""
+    return pd.DataFrame(list(rows), columns=list(headers))
+
+
+def _download_buttons(paths, key_prefix: str) -> None:
+    for index, path in enumerate(paths or []):
+        path = Path(path)
+        if not path.is_file():
+            continue
+        st.download_button(label=path.name, data=path.read_bytes(), file_name=path.name,
+                           key=f"dl::{key_prefix}::{index}::{path.name}")
+
+
+def _render_benchmarks(key_prefix: str) -> None:
+    stored = st.session_state.get(f"result:bench::{key_prefix}")
+    if not stored:
+        st.caption("Actualisez pour comparer les runs enregistrés (lecture locale du dossier d'historique).")
         return
-    schema = STAGE_SETTINGS[stage]
-    shared = (STAGE_SETTINGS["benchmarks"] if stage == "extract" else
-              STAGE_SETTINGS["governance"] + STAGE_SETTINGS["generation"] if stage == "review" else
-              STAGE_SETTINGS["generation"] if stage in {"synthesis", "metadata", "agents"} else [])
-    if shared and len(values) == len(schema) + len(shared):
-        schema = schema + shared
-    if len(values) != len(schema):
-        raise ValueError(f"Invalid {stage} settings: expected {len(schema)} values, got {len(values)}.")
-    converted = {}
-    for (name, kind, label), value in zip(schema, values):
-        if kind == "bool":
-            value = bool(value)
-        elif kind in {"int", "nonnegative_int"}:
-            number = float(value)
-            minimum = 1 if kind == "int" else 0
-            if not math.isfinite(number) or not number.is_integer() or number < minimum:
-                raise ValueError(f"{label}: enter an integer >= {minimum}.")
-            value = int(number)
-        elif kind in {"float", "float01"}:
-            value = float(value)
-            if not math.isfinite(value) or value < 0 or (kind == "float01" and value > 1):
-                raise ValueError(f"{label}: enter a finite number " + ("between 0 and 1." if kind == "float01" else ">= 0."))
-        elif kind.startswith(("choice:", "choice_int:")):
-            choices = kind.split(":", 1)[1].split("|")
-            if str(value) not in choices:
-                raise ValueError(f"{label}: choose one of {', '.join(choices)}.")
-            if kind.startswith("choice_int:"):
-                value = int(value)
-        elif kind == "path":
-            if not str(value or "").strip():
-                raise ValueError(f"{label}: enter a path.")
-            value = Path(str(value).strip()).expanduser()
-        elif kind == "optional_path":
-            value = Path(str(value).strip()).expanduser() if str(value or "").strip() else None
-        elif kind == "delimiters":
-            value = [item.replace("\\n", "\n") for item in str(value).splitlines() if item]
-        elif kind == "languages":
-            value = list(value or [])
-            if not value:
-                raise ValueError("Select at least one language hint.")
-        if name == "page_marker_template":
-            from string import Formatter
-            if any(field not in {None, "page"} for _, field, _, _ in Formatter().parse(value)):
-                raise ValueError("The page marker template supports only {page}.")
-            value.format(page=1)
-        converted[name] = value
-    for name, value in converted.items():
-        setattr(config, name, value)
+    rows, status, leader, comparison, artifacts = stored
+    st.markdown(f"**Statut —** {status}")
+    st.markdown(leader)
+    if rows:
+        st.dataframe(_table(rows, BENCHMARK_HEADERS))
+    with st.expander("Détails de la comparaison (JSON)"):
+        st.json(comparison)
+    _download_buttons(artifacts, f"bench::{key_prefix}")
 
 
-def _provider_defaults(provider: str) -> tuple[str, str, str, str]:
-    """Return base URL, model, API key, and a status line for one provider."""
-    try:
-        profile = provider_profile(provider)
-    except ValueError as exc:
-        return "", "", "", f"**{exc}**"
-    key = os.environ.get(profile.api_key_env, "").strip()
-    if key:
-        status = (
-            f"Key loaded from `{profile.api_key_env}` (masked, session-only, never logged). "
-            "Edit it here to override for this session."
-        )
-    else:
-        status = (
-            f"No key found. Add `{profile.api_key_env}=...` to `.env`, "
-            "or type a key here for this session only."
-        )
-    if profile.notes:
-        status = f"{status}\n\n{profile.notes}"
-    return profile.base_url, profile.model, key, status
+def _benchmarks_panel(key_prefix: str) -> None:
+    _settings_panel("benchmarks", "benchmarks", "Dossiers de benchmarks")
+    if st.button("Actualiser la comparaison", key=f"btn::bench::{key_prefix}"):
+        benchmark_dir = _text("benchmarks::benchmark_dir")
+        reference_dir = _text("benchmarks::benchmark_reference_dir")
+        st.session_state[f"result:bench::{key_prefix}"] = services._load_benchmarks(
+            benchmark_dir, reference_dir)
 
 
-def _generation_defaults(provider: str) -> tuple[str, str, str, str]:
-    """Base URL, text model, key, and status for synthesis/LLM review."""
-    try:
-        profile = provider_profile(provider)
-    except ValueError as exc:
-        return "", "", "", f"**{exc}**"
-    key = os.environ.get(profile.api_key_env, "").strip()
-    model = os.environ.get("SYNTHESIS_MODEL", "").strip()
-    status = (
-        "Set a text-capable model explicitly. This is separate from the OCR vision model; "
-        "the same provider key is used."
-    )
-    if not model:
-        status += " `SYNTHESIS_MODEL` is empty, so live synthesis and LLM review will refuse to start."
-    return profile.base_url, model, key, status
-
-
-def _runtime_config(
-    provider: str,
-    key: str,
-    base_url: str,
-    model: str,
-    *,
-    synthesis_model: str | None = None,
-    stage_output: str = "",
-    manual_overrides: str | None = None,
-) -> PipelineConfig:
-    key = (key or "").strip()
-    config = PipelineConfig(
-        ocr_provider=provider,
-        ocr_api_key=key,
-        session_api_key_override=bool(key),
-        ocr_base_url=base_url.strip(),
-        ocr_model=model.strip(),
-    )
-    if synthesis_model is not None:
-        config.synthesis_model = synthesis_model.strip()
-    if stage_output and stage_output.strip():
-        config.stage_output_dir = Path(stage_output.strip()).expanduser()
-    if manual_overrides is not None:
-        config.manual_overrides_path = Path(manual_overrides).expanduser() if manual_overrides.strip() else None
-    return config
-
-
-def _test_connection(provider: str, key: str, base_url: str, model: str) -> str:
-    try:
-        result = create_adapter(_runtime_config(provider, key, base_url, model)).test_connection()
-        return f"Connection successful. Provider: {result.provider}"
-    except Exception as exc:
-        return f"Connection failed: {exc}"
-
-
-def _collect_paths(files: Any, folder: str, extensions: set[str]) -> list[Path]:
-    """Combine uploads and a folder path, keeping supported files in a stable order."""
-    if files is None:
-        items: list[Any] = []
-    elif isinstance(files, (str, Path)):
-        items = [files]
-    else:
-        items = list(files)
-    paths: list[Path] = [Path(item) for item in items if item]
-    folder = (folder or "").strip()
-    if folder:
-        folder_path = Path(folder).expanduser()
-        if not folder_path.is_dir():
-            raise ValueError(f"Folder does not exist or is not a directory: {folder_path}")
-        paths.extend(sorted(
-            path for path in folder_path.rglob("*")
-            if path.is_file() and path.suffix.lower() in extensions))
-    deduplicated = list(dict.fromkeys(path.resolve() for path in paths))
-    unsupported = [path for path in deduplicated if path.suffix.lower() not in extensions]
-    if unsupported:
-        raise ValueError(f"Unsupported file type: {unsupported[0].name}")
-    return deduplicated
-
-
-def _single_path(value: Any) -> str:
-    if isinstance(value, (list, tuple)):
-        value = value[0] if value else None
-    return str(value) if value else ""
-
-
-def _stage_output_path(value: str) -> Path:
-    return Path((value or STAGE_OUTPUT_DEFAULT).strip()).expanduser()
-
-
-def _concurrency_value(value: Any, default: int, name: str) -> int:
-    """Interpret a GUI concurrency field; 0 means no limit."""
-    if value in (None, ""):
-        return default
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} must be an integer; use 0 for no limit.") from None
-    if number < 0:
-        raise ValueError(f"{name} cannot be negative; use 0 for no limit.")
-    return number
-
-
-def _stage_files(output: Path, names: tuple[str, ...]) -> list[str]:
-    return [str(output / name) for name in names if (output / name).is_file()]
-
-
-def _run(
-    files: list[str] | None,
-    folder: str,
-    provider: str,
-    key: str,
-    base_url: str,
-    model: str,
-    file_concurrency: float | None = None,
-    page_concurrency: float | None = None,
-    ocr_concurrency: float | None = None,
-    report: Callable[[str], None] | None = None,
-    force: bool = False,
-    test_connection: bool = False,
-    rules_report: bool = False,
-    *advanced_settings: Any,
-    ocr_only: bool = False,
-    force_ocr: bool = False,
-) -> tuple[Any, ...]:
-    try:
-        paths = _collect_paths(files, folder, {".pdf", ".txt", ".md", ".docx"})
-        file_workers = _concurrency_value(
-            file_concurrency, _DEFAULTS.file_concurrency, "Documents at once")
-        page_workers = _concurrency_value(
-            page_concurrency, _DEFAULTS.page_concurrency, "Pages per document")
-        ocr_workers = _concurrency_value(
-            ocr_concurrency, _DEFAULTS.ocr_concurrency, "OCR calls in total")
-        config = _runtime_config(provider, key, base_url, model)
-        _apply_stage_settings(config, "extract", advanced_settings)
-    except (ValueError, OSError, TypeError) as exc:
-        return [], [], "", "", str(exc), []
-    if not paths:
-        return [], [], "", "", "Upload files or enter a folder path.", []
-    config.file_concurrency = file_workers
-    config.page_concurrency = page_workers
-    config.ocr_concurrency = ocr_workers
-
-    if test_connection:
-        try:
-            create_adapter(config).test_connection()
-        except Exception:
-            return [], [], "", "", "OCR connection test failed; check the provider, key, URL and model.", []
-    options = {"apply_cleaning": False, "force_ocr": force_ocr} if ocr_only else {}
-    summary = (process_batch(paths, config, force=True, progress=report, **options) if force else
-               process_batch(paths, config, progress=report, **options))
-    status_rows, page_rows, original, cleaned, outputs = [], [], [], [], []
-    for result in summary["results"]:
-        status_rows.append([Path(result["source"]).name, result.get("status", "failed"),
-                            result.get("detected_type", ""), result.get("route_summary", ""),
-                            "; ".join(result.get("warnings", [])) or result.get("error", "")])
-        if result.get("output_path"):
-            outputs.append(result["output_path"])
-        if result.get("report_path") and Path(result["report_path"]).is_file():
-            outputs.append(result["report_path"])
-        if "original_text" in result:
-            original.append(f"### {Path(result['source']).name}\n{result['original_text']}")
-            cleaned.append(f"### {Path(result['source']).name}\n{result['cleaned_text']}")
-        for page in result.get("pages", []):
-            signals = page["signals"]
-            page_rows.append([Path(result["source"]).name, page["page_number"], page["route"],
-                              signals["extracted_characters"], signals["valid_character_ratio"],
-                              signals["full_page_image_ratio"], "; ".join(page["warnings"]),
-                              page["ocr_failed"]])
-    summary_text = (f"{summary['files_processed']} processed, {summary['files_skipped']} skipped, "
-                    f"{summary['files_failed']} failed; {summary['pages_routed_to_ocr']} pages routed to OCR; "
-                    f"{summary['total_characters']} output characters. Provider: {summary['provider']}.")
-    if summary.get("benchmark"):
-        summary_text += f" Metrics history: {summary['benchmark']['history_path']}."
-    if rules_report:
-        from collections import Counter
-        from corpus_pipeline.artifacts import write_json
-        from corpus_pipeline.settings import load_json
-        counts = Counter()
-        for result in summary["results"]:
-            pages = result.get("pages")
-            if pages is None and result.get("report_path"):
-                pages = load_json(Path(result["report_path"])).get("pages", [])
-            for page in pages or []:
-                counts.update(page.get("cleaning_hits", {}))
-        report_path = config.output_dir / "rules-report.json"
-        write_json(report_path, dict(counts))
-        outputs.append(str(report_path))
-    return status_rows, page_rows, "\n\n".join(original), "\n\n".join(cleaned), summary_text, outputs
-
-
-def _run_stream(
-    files: list[str] | None,
-    folder: str,
-    provider: str,
-    key: str,
-    base_url: str,
-    model: str,
-    file_concurrency: float | None = None,
-    page_concurrency: float | None = None,
-    ocr_concurrency: float | None = None,
-    force: bool = False,
-    test_connection: bool = False,
-    rules_report: bool = False,
-    *advanced_settings: Any,
-    ocr_only: bool = False,
-    force_ocr: bool = False,
-) -> Iterator[tuple[Any, ...]]:
-    """Stream live extraction events, then yield the final tables and outputs."""
-    updates: queue.Queue[tuple[str, Any]] = queue.Queue()
-    outcome: dict[str, Any] = {}
-
-    def notify(message: str) -> None:
-        updates.put(("log", message))
-
-    def work() -> None:
-        try:
-            result = _run(
-                files, folder, provider, key, base_url, model,
-                file_concurrency, page_concurrency, ocr_concurrency, notify,
-                force, test_connection, rules_report,
-                *advanced_settings, ocr_only=ocr_only, force_ocr=force_ocr)
-            outcome["result"] = result
-            updates.put(("result", result))
-        except BaseException as exc:  # Keep the generator alive to report the failure.
-            outcome["error"] = str(exc) or exc.__class__.__name__
-        finally:
-            updates.put(("done", None))
-
-    worker = threading.Thread(target=work, daemon=True, name="gui-extraction")
-    worker.start()
-
-    lines: list[str] = []
-    last_message = "Starting extraction"
-    last_update = 0.0
-    result: tuple[Any, ...] | None = None
-    while result is None:
-        batch: list[tuple[str, Any]] = []
-        try:
-            batch.append(updates.get(timeout=0.25))
-            while True:
-                try:
-                    batch.append(updates.get_nowait())
-                except queue.Empty:
-                    break
-        except queue.Empty:
-            pass
-
-        got_message = False
-        for kind, payload in batch:
-            if kind == "log":
-                lines.append(f"[{time.strftime('%H:%M:%S')}] {payload}")
-                last_message = payload
-                got_message = True
-            elif kind == "result":
-                result = payload
-            elif kind == "done" and "result" not in outcome:
-                outcome.setdefault("error", "worker stopped without a result")
-        if len(lines) > LIVE_LOG_LINES:
-            lines = lines[-LIVE_LOG_LINES:]
-
-        now = time.monotonic()
-        if result is None and (got_message or now - last_update >= 1.0):
-            yield ([], [], "", "", f"Running — {last_message}", [], "\n".join(lines))
-            last_update = now
-        if result is None and not worker.is_alive():
-            break
-
+def _render_stage_result(key_prefix: str) -> None:
+    """Render a stored (result, status, artifacts) triple; errors go to st.error."""
+    stored = st.session_state.get(f"result:{key_prefix}")
+    if stored is None:
+        return
+    result, status, artifacts = stored
     if result is None:
-        error = outcome.get("error", "unknown error")
-        result = ([], [], "", "", f"Extraction failed: {error}", [])
-    yield (*result, "\n".join(lines))
-
-
-def _run_synthesis(
-    files: Any,
-    folder: str,
-    overrides_path: str,
-    max_samples: float | None,
-    dry_run: bool,
-    stage_output: str,
-    provider: str,
-    key: str,
-    base_url: str,
-    synthesis_model: str,
-    screening_mode: str = "legal",
-    topics_only: bool = False,
-    topic_max_calls: float | None = None,
-    *advanced_settings: Any,
-    progress=gr.Progress(track_tqdm=False),
-) -> tuple[Any, str, list[str]]:
-    try:
-        uploads = _collect_paths(files, "", {".txt", ".md"})
-        paths = uploads or _collect_paths(None, folder, {".txt", ".md"})
-        if not paths:
-            return None, "Upload cleaned TXT/MD or select the Cleaning output folder.", []
-        override = (overrides_path or "").strip() or None
-        config = _runtime_config(
-            provider, key, base_url, synthesis_model,
-            synthesis_model=synthesis_model,
-            stage_output=stage_output,
-            manual_overrides=override or "",
-        )
-        config.synthesis_screening_mode = screening_mode
-        _apply_stage_settings(config, "synthesis", advanced_settings)
-        if topic_max_calls is not None:
-            config.topic_max_calls = int(topic_max_calls)
-        from corpus_pipeline.synthesis.runner import synthesize
-        limit = int(max_samples) if max_samples not in (None, "") else None
-        result = synthesize(paths, config, dry_run=bool(dry_run), max_samples=limit,
-                            topics_only=bool(topics_only),
-                            progress=lambda message: progress((0, None), desc=message))
-        output = _stage_output_path(stage_output) / "synthesis"
-        artifacts = sorted(str(path) for path in output.rglob("*") if path.is_file() and
-                           "checkpoints" not in path.parts and "cache" not in path.parts)
-        if dry_run:
-            status = (f"Dry run: {result.get('selected_units', 0)} of "
-                      f"{result.get('eligible_units', 0)} eligible units selected; no model calls.")
-        elif topics_only:
-            status = (f"Discovered {result.get('topic_groups', 0)} topic groups; "
-                      f"{result.get('topic_model_calls', 0)} model calls; no QA generation.")
-        else:
-            status = (f"Generated {result.get('generated', 0)} QA records; "
-                      f"{result.get('failed', 0)} failed.")
-        if screening_mode == "automatic":
-            status += f" Theme details and group members: {output / 'topics.json'}."
-            if result.get("topic_pending_documents", 0) or result.get("topic_ungrouped_documents", 0):
-                status += (f" {result.get('topic_pending_documents', 0)} themes pending; "
-                           f"{result.get('topic_ungrouped_documents', 0)} documents not yet grouped. "
-                           "See topic warnings (dry run, model error, or call budget).")
-        return result, status, artifacts
-    except STAGE_ERRORS as exc:
-        return None, f"Synthesis failed: {exc}", []
-
-
-def _read_stage_inputs(files: Any, input_path: str) -> list[Path]:
-    # Explicit uploads win over the prefilled path so a file is never processed twice.
-    paths = _collect_paths(files, "", {".jsonl"})
-    path_text = (input_path or "").strip()
-    if not paths and path_text:
-        explicit = Path(path_text).expanduser()
-        if not explicit.is_file():
-            raise ValueError(f"Input file does not exist: {explicit}")
-        if explicit.suffix.lower() != ".jsonl":
-            raise ValueError("Governance and review consume JSONL files.")
-        paths.append(explicit.resolve())
-    return list(dict.fromkeys(paths))
-
-
-def _topic_group_rows(stage_output: str, mode: str) -> list[list[Any]]:
-    """Show discovered group membership without further model requests."""
-    if mode != "automatic":
-        return []
-    from corpus_pipeline.settings import load_json
-    try:
-        result = load_json(_stage_output_path(stage_output) / "synthesis" / "topics.json")
-        return [[group["topic"], len(group["members"]),
-                 "\n".join(member["source_file"] for member in group["members"])]
-                for group in result.get("groups", [])]
-    except STAGE_ERRORS:
-        return []
-
-
-def _run_governance(
-    files: Any,
-    input_path: str,
-    stage_output: str,
-    *advanced_settings: Any,
-) -> tuple[Any, str, list[str]]:
-    try:
-        paths = _read_stage_inputs(files, input_path)
-        if not paths:
-            return None, "Provide at least one QA JSONL file.", []
-        from corpus_pipeline.artifacts import read_jsonl
-        from corpus_pipeline.governance.runner import process_corpus
-        records = [row for path in paths for row in read_jsonl(path)]
-        config = PipelineConfig()
-        config.stage_output_dir = _stage_output_path(stage_output)
-        _apply_stage_settings(config, "governance", advanced_settings)
-        result = process_corpus(records, config)
-        output = config.stage_output_dir / "governance"
-        status = (f"{len(records)} records: {result.get('pass', 0)} pass, "
-                  f"{result.get('manual', 0)} manual, {result.get('intercept', 0)} intercept, "
-                  f"{result.get('duplicates', 0)} duplicates.")
-        return result, status, _stage_files(
-            output, ("summary.json", "pass.jsonl", "manual.jsonl", "intercept.jsonl", "duplicates.jsonl"))
-    except STAGE_ERRORS as exc:
-        return None, f"Governance failed: {exc}", []
-
-
-def _run_review(
-    files: Any,
-    input_path: str,
-    llm_review: bool,
-    stage_output: str,
-    provider: str,
-    key: str,
-    base_url: str,
-    synthesis_model: str,
-    *advanced_settings: Any,
-) -> tuple[Any, str, list[str]]:
-    try:
-        paths = _read_stage_inputs(files, input_path)
-        if not paths:
-            return None, "Provide at least one governed JSONL file.", []
-        if llm_review and not (synthesis_model or "").strip():
-            return None, "Set the text model in the generation settings before enabling LLM review.", []
-        from corpus_pipeline.artifacts import read_jsonl
-        from corpus_pipeline.review.runner import review_corpus
-        records = [row for path in paths for row in read_jsonl(path)]
-        config = _runtime_config(
-            provider, key, base_url, synthesis_model,
-            synthesis_model=synthesis_model,
-            stage_output=stage_output,
-        )
-        config.review_llm_enabled = bool(llm_review)
-        _apply_stage_settings(config, "review", advanced_settings)
-        result = review_corpus(records, config)
-        output = config.stage_output_dir / "review"
-        mode = "model review/repair" if llm_review else "offline deterministic review"
-        status = (f"{len(records)} records via {mode}: {result.get('accept', 0)} accepted, "
-                  f"{result.get('reject', 0)} rejected, {result.get('manual', 0)} manual; "
-                  f"{result.get('repair_attempts', 0)} repair attempts.")
-        return result, status, _stage_files(
-            output, ("summary.json", "accepted.jsonl", "rejected.jsonl", "manual.jsonl", "audit.jsonl"))
-    except STAGE_ERRORS as exc:
-        return None, f"Review failed: {exc}", []
-
-
-def _run_metadata(files: Any, folder: str, dry_run: bool, use_model: bool,
-                  max_calls: float, stage_output: str, provider: str, key: str,
-                  base_url: str, metadata_model: str,
-                  semantic_enabled: bool | None = None,
-                  embedding_model: str | None = None,
-                  *advanced_settings: Any,
-                  chunker_on_legal: bool | None = None) -> tuple[Any, str, list, list, list[str]]:
-    """Session settings stay in memory; metadata never rewrites earlier stages."""
-    try:
-        from corpus_pipeline.artifacts import read_jsonl
-        from corpus_pipeline.metadata.runner import discover_metadata
-        from corpus_pipeline.settings import load_json
-        paths = _collect_paths(files, folder, {".txt", ".md"})
-        if not paths:
-            return None, "Upload cleaned TXT/MD or select a folder.", [], [], []
-        config = _runtime_config(provider, key, base_url, "", stage_output=stage_output)
-        config.metadata_model = (metadata_model or "").strip()
-        config.metadata_llm_enabled = bool(use_model)
-        config.metadata_max_calls = int(max_calls)
-        if chunker_on_legal is not None:
-            config.metadata_chunk_legal_documents = bool(chunker_on_legal)
-        if isinstance(semantic_enabled, str):
-            config.metadata_chunker = semantic_enabled
-            config.metadata_semantic_enabled = config.metadata_chunker == "semantic"
-            if len(advanced_settings) < 3:
-                raise ValueError("Chunker-specific settings are incomplete.")
-            config.metadata_neural_model = str(advanced_settings[0] or "").strip()
-            config.metadata_neural_device = str(advanced_settings[1] or "").strip()
-            config.metadata_neural_min_chars = int(advanced_settings[2])
-            advanced_settings = advanced_settings[3:]
-        elif semantic_enabled is not None:
-            config.metadata_semantic_enabled = bool(semantic_enabled)
-            config.metadata_chunker = "semantic" if semantic_enabled else "recursive"
-        if embedding_model is not None or semantic_enabled is not None:
-            config.metadata_embedding_model = (embedding_model or "").strip()
-        config.metadata_skip_window = 0  # Fixed source-order invariant, not an editable toggle.
-        try:
-            _apply_stage_settings(config, "metadata", advanced_settings)
-            config.validate_metadata()
-        except (ValueError, TypeError):
-            return None, "Invalid metadata settings: check sizes, thresholds, delimiter policy and request limits.", [], [], []
-        result = discover_metadata(paths, config, dry_run=bool(dry_run))
-        output = config.stage_output_dir / "metadata"
-        registry = load_json(output / "field-registry.json")
-        fields = [[row["canonical_label"], row["value_type"], row["scope"], row["occurrence_count"],
-                   row["status"], row["min_confidence"], row["field_id"]] for row in registry.get("fields", [])]
-        queue_path = output / "review-queue.jsonl"
-        queue = read_jsonl(queue_path) if queue_path.is_file() else []
-        reviews = [[row.get("source", ""), row.get("observation", {}).get("label", ""),
-                    row.get("observation", {}).get("status", row.get("status")),
-                    row.get("observation", {}).get("reason", row.get("reason", ""))] for row in queue]
-        chunkers = result.get("chunkers", {})
-        chonkie_chunks = sum(count for name, count in chunkers.items() if name.startswith("chonkie_"))
-        fallback_chunks = sum(count for name, count in chunkers.items()
-                              if not name.startswith("chonkie_"))
-        if dry_run:
-            status = "Dry run: no provider calls or chunking models initialized; boundaries are provisional."
-        else:
-            status = (f"Metadata: {result['processed']} documents; {result['model_calls']} model calls; "
-                      f"{result['review_cases']} review cases. Chonkie: {chonkie_chunks} documents; "
-                      f"other chunkers: {fallback_chunks}. Shadow mode: training text is unaffected.")
-        names = (("plan.json", "dry-run-summary.json") if dry_run else (
-            "documents.jsonl", "observations.jsonl", "field-registry.json", "registry-history.jsonl",
-            "summary.json", "review-queue.jsonl", "plan.json"))
-        return result, status, fields, reviews, _stage_files(output, names)
-    except STAGE_ERRORS:
-        return None, ("Metadata failed. Check the input files/output permissions; live extraction requires "
-                      "an explicit metadata model and a valid provider key."), [], [], [],
-
-
-def _run_metadata_evaluation(reference_file: Any, stage_output: str,
-                             min_precision: float, min_recall: float,
-                             min_examples: float) -> tuple[Any, str]:
-    """Evaluate saved metadata against an annotated JSONL file."""
-    try:
-        reference = _single_path(reference_file)
-        if not reference:
-            return None, "Upload annotated reference JSONL first."
-        config = PipelineConfig()
-        config.stage_output_dir = _stage_output_path(stage_output)
-        _apply_stage_settings(config, "evaluation", (min_precision, min_recall, min_examples))
-        from corpus_pipeline.benchmark import evaluate_metadata
-        result = evaluate_metadata(
-            config.stage_output_dir / "metadata" / "documents.jsonl", Path(reference),
-            config.stage_output_dir / "metadata" / "evaluation.json",
-            min_precision=config.metadata_eval_min_precision, min_recall=config.metadata_eval_min_recall,
-            min_examples=config.metadata_eval_min_examples)
-        precision, recall = result.get("precision"), result.get("recall")
-        display = lambda value: "unavailable" if value is None else f"{value:.3f}"
-        return result, f"Evaluation complete: precision {display(precision)}, recall {display(recall)}."
-    except STAGE_ERRORS as exc:
-        return None, f"Metadata evaluation failed: {exc}"
-
-
-def _run_llm_quality_evaluation(target: str, input_path: str, stage_output: str,
-                                provider: str, key: str, base_url: str, model: str,
-                                max_calls: float | None, repair_enabled: bool = False,
-                                repair_max_calls: float | None = None,
-                                chunk_chars: float | None = None,
-                                chunk_tokens: float | None = None,
-                                judge_mode: str = "heuristic") -> tuple[Any, str, list[str]]:
-    """Run an opt-in bounded quality judge and keep its report outside production JSONL."""
-    try:
-        source = Path((input_path or "").strip()).expanduser()
-        if not source.is_file():
-            return None, f"Select an existing {target} JSONL file to evaluate.", []
-        if max_calls in (None, "") or int(max_calls) != float(max_calls) or int(max_calls) < 0:
-            return None, "Judge call budget must be a non-negative integer.", []
-        if target == "chunks" and judge_mode not in {"heuristic", "llm"}:
-            return None, "Chunk judge mode must be 'heuristic' or 'llm'.", []
-        config = _runtime_config(provider, key, base_url, model, synthesis_model=model,
-                                 stage_output=stage_output)
-        config.chunk_judge_mode = judge_mode
-        config.chunk_repair_enabled = bool(repair_enabled) if target == "chunks" else False
-        if repair_max_calls not in (None, ""):
-            if int(repair_max_calls) != float(repair_max_calls) or int(repair_max_calls) < 0:
-                return None, "Repair call budget must be a non-negative integer.", []
-            config.chunk_repair_max_calls = int(repair_max_calls)
-        if chunk_chars not in (None, ""):
-            config.metadata_chunk_chars = int(chunk_chars)
-        if chunk_tokens not in (None, ""):
-            config.metadata_chunk_tokens = int(chunk_tokens)
-        if target == "chunks" and config.chunk_repair_enabled:
-            config.validate_chunk_repair()
-            if config.metadata_chunk_chars < 1 or config.metadata_chunk_tokens < 1:
-                return None, "Chunk character and token limits must be positive integers.", []
-        evaluators = {
-            "chunks": "evaluate_chunk_quality",
-            "metadata": "evaluate_metadata_quality",
-            "qa": "evaluate_qa_quality",
-            "review": "evaluate_review_quality",
-        }
-        if target not in evaluators:
-            return None, "Unknown quality evaluation target.", []
-        from corpus_pipeline import benchmark
-        evaluator = getattr(benchmark, evaluators[target])
-        output_root = config.stage_output_dir
-        output = (output_root / "synthesis" / "chunking" / "evaluation.json" if target == "chunks"
-                  else output_root / "evaluation" / f"{target}-quality.json")
-        kwargs = {"config": config, "judge_model": model, "max_calls": int(max_calls)}
-        if target == "chunks":
-            repair_result = benchmark.evaluate_chunks(
-                source, output.parent, config=config, judge_model=model, judge_max_calls=int(max_calls),
-                repair_enabled=bool(repair_enabled), repair_max_calls=config.chunk_repair_max_calls,
-                max_chunk_chars=config.metadata_chunk_chars, max_chunk_tokens=config.metadata_chunk_tokens,
-                judge_mode=judge_mode)
-            result = repair_result["evaluation"]
-            referred_output = Path(repair_result["referred_chunks"])
-            referral_summary = repair_result["referral_summary"]
-            result["referred_chunks"] = referral_summary
-            if repair_result["repair"]:
-                result["repair"] = repair_result["repair"]
-                artifacts = [str(output), str(referred_output),
-                             repair_result["repair"]["outputs"]["chunks"],
-                             repair_result["repair"]["outputs"]["report"],
-                             repair_result["repair"]["outputs"]["evaluation"]]
-            else:
-                artifacts = [str(output), str(referred_output)]
-        else:
-            result = evaluator(source, output, **kwargs)
-        status = (f"Evaluation complete ({'offline heuristic' if target == 'chunks' and judge_mode == 'heuristic' else 'LLM'} judge): "
-                  f"{result.get('judged_records', result.get('judged_chunks', 0))} judged, "
-                  f"{result.get('flagged_records', result.get('flagged_chunks', 0))} flagged, "
-                  f"{result.get('judge_calls', 0)} judge calls. Scores are triage signals.")
-        if target != "chunks":
-            artifacts = [str(output)]
-        if target == "chunks":
-            status += (f" Derived chunks with referrals: {referral_summary['chunks_with_referrals']}; "
-                       "source chunks JSONL remains unchanged.")
-            if repair_result.get("repair_skipped"):
-                status += " Boundary repair skipped: the offline judge does not produce boundary assessments."
-            if repair_result["repair"]:
-                repair = repair_result["repair"]
-                status += (f" Repair accepted {repair['accepted_regions']} regions; "
-                           f"{repair['unresolved_regions']} unresolved, "
-                           f"{repair['additional_calls']} additional calls.")
-        return result, status, artifacts
-    except STAGE_ERRORS:
-        return None, f"{target.title()} quality evaluation failed; check input paths, limits, provider and judge model. Provider error details are withheld.", []
-
-
-def _load_benchmarks(
-    benchmark_dir: str,
-    reference_dir: str,
-) -> tuple[list[list[Any]], str, str, Any, list[str]]:
-    try:
-        from corpus_pipeline.benchmark import load_comparison
-        config = PipelineConfig(
-            benchmark_dir=Path((benchmark_dir or "").strip() or BENCHMARK_DIR_DEFAULT),
-            benchmark_reference_dir=Path((reference_dir or "").strip() or REFERENCE_DIR_DEFAULT),
-        )
-        comparison = load_comparison(config)
-        rows = [[
-            group["provider"],
-            group["model"],
-            group["documents"],
-            group["documents_with_reference"],
-            group["ocr_pages"],
-            group["ocr_attempted"],
-            group["ocr_failure_rate"],
-            group["ocr_pages_per_minute"],
-            group["mean_document_wall_s"],
-            group["mean_valid_character_ratio"],
-            group["mean_cer"],
-            group["mean_cer_precision"],
-            group["mean_cer_recall"],
-            group["mean_cer_f1"],
-            group["mean_wer"],
-            group["mean_raw_cer"],
-            group["mean_cer_improvement"],
-        ] for group in comparison["groups"]]
-        leader = comparison.get("lowest_mean_cer")
-        if leader:
-            leader_text = (
-                f"**Lowest mean CER:** `{leader['provider']} / {leader['model']}` — "
-                f"{leader['mean_cer']:.4f}"
-            )
-        else:
-            leader_text = (
-                "No reference-based CER yet. Add `data/reference/<source-stem>.txt` "
-                "and rerun extraction with `--force`."
-            )
-        history = Path(comparison["history_path"])
-        status = f"{comparison['documents']} saved document rows in {history}."
-        if not rows:
-            status += " No benchmark rows yet; run extraction first."
-        downloads = [str(history)] if history.is_file() else []
-        downloads += [str(config.benchmark_dir / name)
-                      for name in ("comparison.json", "comparison.csv")
-                      if (config.benchmark_dir / name).is_file()]
-        return rows, status, leader_text, comparison, downloads
-    except (OSError, ValueError) as exc:
-        return [], f"Benchmark read failed: {exc}", "", None, []
-
-
-def _run_ocr_stream(files, folder, provider, key, base_url, model, file_workers, page_workers,
-                    ocr_workers, force, preflight, root, force_ocr, *settings):
-    """Use the existing streaming worker while exporting raw extraction only."""
-    force_ocr = bool(force_ocr)
-    config = PipelineConfig()
-    count = len(STAGE_SETTINGS["ocr"])
-    try:
-        _apply_stage_settings(config, "ocr", settings[:count])
-        _apply_stage_settings(config, "benchmarks", settings[count:])
-    except (ValueError, TypeError) as error:
-        yield [], [], "", "", str(error), [], ""
+        st.error(status)
         return
-    config.output_dir = _stage_output_path(root) / "ocr"
-    config.semantic_rules_enabled = False
-    legacy = tuple(_setting_default(config, name, kind) for name, kind, _ in
-                   STAGE_SETTINGS["extract"] + STAGE_SETTINGS["benchmarks"])
-    for update in _run_stream(files, folder, provider, key, base_url, model, file_workers, page_workers,
-                              ocr_workers, force, preflight, False, *legacy, ocr_only=True,
-                              force_ocr=force_ocr):
-        yield (*update[:3], *update[4:])
+    st.markdown(f"**Statut —** {status}")
+    with st.expander("Détails JSON"):
+        st.json(result)
+    _download_buttons(artifacts, key_prefix)
 
 
-def _run_cleaning(files, folder, root, format_enabled, force, *settings,
-                  progress=gr.Progress(track_tqdm=False)):
+def _render_metadata_result(key_prefix: str) -> None:
+    """Render a stored (result, status, fields, reviews, artifacts) 5-tuple."""
+    stored = st.session_state.get(f"result:{key_prefix}")
+    if stored is None:
+        return
+    result, status, fields, reviews, artifacts = stored
+    if result is None:
+        st.error(status)
+        return
+    st.markdown(f"**Statut —** {status}")
+    if fields:
+        st.markdown("**Registre des champs découverts**")
+        st.dataframe(_table(fields, ["Champ", "Type", "Portée", "Documents", "Statut",
+                                     "Confiance min.", "Identifiant"]))
+    if reviews:
+        st.markdown("**File de review optionnelle**")
+        st.dataframe(_table(reviews, ["Source", "Label", "Statut", "Raison"]))
+    with st.expander("Détails JSON"):
+        st.json(result)
+    _download_buttons(artifacts, key_prefix)
+
+
+def _generation_panel() -> None:
+    """Shared text-generation provider block (Synthesis, Metadata, LLM Review,
+    chunking contextualization). The key is masked and session-only."""
+    state = st.session_state
+    state.setdefault("gen_provider", GENERATION_DEFAULT)
+    labels = {provider_id: label for label, provider_id in GENERATION_PROVIDERS}
+    st.selectbox("Provider de génération", options=list(labels), key="gen_provider",
+                 format_func=labels.__getitem__)
+    state.setdefault("gen_api_key", "")
+    st.text_input("Clé API (fournisseur de texte)", type="password", key="gen_api_key",
+                  placeholder="Chargée depuis .env sinon vide")
+    st.text_input("URL de base", key="gen_base_url")
+    st.text_input("Modèle de texte (SYNTHESIS_MODEL)", key="gen_model")
+    status = state.get("gen_key_status", "")
+    if status:
+        st.markdown(status)
+    _settings_panel("generation", "gen", "Délais et tentatives de requête")
+
+
+def _ocr_provider_panel() -> None:
+    state = st.session_state
+    state.setdefault("ocr_provider", DEFAULT_PROVIDER)
+    labels = {provider_id: label for label, provider_id in provider_choices()}
+    st.selectbox("Provider OCR", options=list(labels), key="ocr_provider",
+                 format_func=labels.__getitem__)
+    state.setdefault("ocr_api_key", "")
+    st.text_input("Clé API (masquée, session uniquement)", type="password", key="ocr_api_key",
+                  placeholder="Chargée depuis .env sinon vide")
+    st.text_input("URL de base", key="ocr_base_url")
+    st.text_input("Modèle", key="ocr_model")
+    status = state.get("ocr_key_status")
+    if status:
+        st.markdown(status)
+    if st.button("Tester la connexion", key="btn::ocr-connection"):
+        state["ocr_connection_status"] = _test_connection(
+            _text("ocr_provider", DEFAULT_PROVIDER), _text("ocr_api_key"),
+            _text("ocr_base_url"), _text("ocr_model"))
+    connection = state.get("ocr_connection_status")
+    if connection:
+        st.markdown(connection)
+
+
+# ---------------------------------------------------------------------------
+# Vue d'ensemble
+# ---------------------------------------------------------------------------
+
+def _count_lines(path: Path) -> int | None:
     try:
-        from corpus_pipeline.cleaning import clean_files
-        config = PipelineConfig(stage_output_dir=_stage_output_path(root))
-        _apply_stage_settings(config, "cleaning", settings)
-        paths = _collect_paths(files, "", {".txt", ".md"}) or _collect_paths(None, folder, {".txt", ".md"})
-        if not paths:
-            return None, "Select OCR text files or an OCR folder.", "", "", []
-        result = clean_files(paths, config, format_cleaning=bool(format_enabled), force=bool(force),
-                             progress=lambda message: progress((0, None), desc=message))
-        before, after, downloads = [], [], []
-        for record in result.pop("results"):
-            for key in ("output_path", "report_path"):
-                if record.get(key):
-                    downloads.append(record[key])
-            if record.get("original_text") is not None:
-                before.append(record["original_text"])
-                after.append(record["cleaned_text"])
-        downloads += _stage_files(config.stage_output_dir / "cleaning", ("summary.json", "rules-report.json"))
-        return result, f"{result['files_processed']} cleaned, {result['files_skipped']} skipped, {result['files_failed']} failed.", "\n\n".join(before), "\n\n".join(after), downloads
-    except STAGE_ERRORS:
-        return None, "Cleaning failed; check the input, output folder and correction rules.", "", "", []
+        with path.open(encoding="utf-8") as handle:
+            return sum(1 for _ in handle)
+    except OSError:
+        return None
 
 
-def _run_synthesis_agents(files, path, max_samples, dry_run, root, provider, key, base_url, model,
-                          questions_only, *settings, progress=gr.Progress(track_tqdm=False)):
+def _read_summary(path: Path) -> dict | None:
     try:
-        from corpus_pipeline.synthesis.runner import synthesize_chunks
-        from corpus_pipeline.artifacts import read_jsonl
-        config = _runtime_config(provider, key, base_url, model, synthesis_model=model, stage_output=root)
-        _apply_stage_settings(config, "agents", settings)
-        paths = _read_stage_inputs(files, path)
-        if not paths:
-            return None, "Select saved chunks JSONL from the chunking step.", []
-        result = synthesize_chunks([row for source in paths for row in read_jsonl(source)], config,
-                                   max_samples=int(max_samples), dry_run=bool(dry_run),
-                                   questions_only=bool(questions_only),
-                                   progress=lambda message: progress((0, None), desc=message))
-        label = "questions" if questions_only else "QA records"
-        status = (f"Dry run: {result['selected_units']} chunks selected; no model calls." if dry_run else
-                  f"Generated {result['generated']} {label}; {result['failed']} failed.")
-        output = config.stage_output_dir / "synthesis"
-        artifacts = sorted(str(p) for p in output.rglob("*") if p.is_file() and
-                           "checkpoints" not in p.parts and "cache" not in p.parts)
-        return result, status, artifacts
-    except STAGE_ERRORS:
-        return None, "Synthesis failed; check chunks and settings. Live generation requires a text model and provider key.", []
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
-def _run_synthesis_metadata(files, folder, dry_run, use_model, max_calls, root, provider, key,
-                            base_url, model, semantic, embedding, chunk_legal=False, *settings):
-    """Keep metadata and the chunks consumed by the agents inside Synthesis."""
-    metadata_root = _stage_output_path(root) / "synthesis"
-    result = _run_metadata(files, folder, dry_run, use_model, max_calls, str(metadata_root), provider,
-                           key, base_url, model, semantic, embedding, *settings,
-                           chunker_on_legal=bool(chunk_legal))
-    if result[0] is not None and not dry_run:
-        try:
-            from corpus_pipeline.metadata.runner import export_synthesis_chunks
-            paths = _collect_paths(files, "", {".txt", ".md"}) or _collect_paths(None, folder, {".txt", ".md"})
-            chunks = export_synthesis_chunks(PipelineConfig(stage_output_dir=_stage_output_path(root)), paths,
-                                               metadata_root=metadata_root)
-            result[0]["synthesis_chunks"] = chunks
-            return result[0], result[1] + f" {chunks['chunks']} chunks ready for the agents.", result[2], result[3], [*result[4], chunks["output"]]
-        except STAGE_ERRORS:
-            return result[0], result[1] + " Chunk export failed; rerun before generating questions.", result[2], result[3], result[4]
-    return result
+STAGE_PAGES = {
+    "OCR": "Importer / OCR",
+    "Nettoyage": "Nettoyer",
+    "Chunks": "Préparer les contenus",
+    "Métadonnées": "Préparer les contenus",
+    "Questions-réponses": "Préparer les contenus",
+    "Gouvernance": "Contrôler",
+    "Review": "Contrôler",
+    "Corpus": "Exporter",
+}
 
 
-def _run_corpus(files, input_path, root):
-    try:
-        from corpus_pipeline.artifacts import export_corpus, read_jsonl
-        paths = _read_stage_inputs(files, input_path)
-        if not paths:
-            return None, "Select accepted review JSONL first.", []
-        result = export_corpus([row for path in paths for row in read_jsonl(path)], _stage_output_path(root) / "corpus")
-        return result, f"{result['exported']} accepted QA exported; {result['excluded']} excluded.", _stage_files(
-            _stage_output_path(root) / "corpus", ("corpus.jsonl", "provenance.jsonl", "summary.json"))
-    except STAGE_ERRORS:
-        return None, "Corpus export failed; check the accepted review files and output folder.", []
+def _page_overview() -> None:
+    st.title("Vue d'ensemble")
+    root = Path(_text("stage_root", STAGE_OUTPUT_DEFAULT)).expanduser()
+    st.caption(f"Racine de sortie : `{root}` (modifiable dans la barre latérale). "
+               "Les sous-dossiers nommés contiennent les artefacts ; rien n'est déplacé.")
+
+    ocr_files = sorted((root / "ocr").glob("*.txt")) if (root / "ocr").is_dir() else []
+    stages = [
+        ("OCR", (root / "ocr").is_dir(),
+         f"{_french_count(len(ocr_files), 'fichier', 'fichiers')} de texte extrait." if ocr_files else None),
+        ("Nettoyage", (root / "cleaning").is_dir(), None),
+        ("Chunks", (root / "synthesis" / "chunking" / "chunks.jsonl").is_file(), None),
+        ("Métadonnées", (root / "synthesis" / "metadata" / "documents.jsonl").is_file(), None),
+        ("Questions-réponses", (root / "synthesis" / "qa.jsonl").is_file(), None),
+        ("Gouvernance", (root / "governance" / "summary.json").is_file(), None),
+        ("Review", (root / "review" / "summary.json").is_file(), None),
+        ("Corpus", (root / "corpus" / "summary.json").is_file(), None),
+    ]
+
+    artifact_paths = {
+        "Chunks": root / "synthesis" / "chunking" / "chunks.jsonl",
+        "Métadonnées": root / "synthesis" / "metadata" / "documents.jsonl",
+        "Questions-réponses": root / "synthesis" / "qa.jsonl",
+    }
+    summary_paths = {
+        "Nettoyage": root / "cleaning" / "summary.json",
+        "Gouvernance": root / "governance" / "summary.json",
+        "Review": root / "review" / "summary.json",
+        "Corpus": root / "corpus" / "summary.json",
+    }
+    details = {
+        "Nettoyage": lambda summary: (
+            f"{_french_count(summary.get('files_processed', 0), 'traité', 'traités')}, "
+            f"{_french_count(summary.get('files_skipped', 0), 'ignoré', 'ignorés')}, "
+            f"{summary.get('files_failed', 0)} en échec."
+            if summary_paths["Nettoyage"].is_file() else None),
+        "Gouvernance": lambda summary: (
+            f"{summary.get('pass', 0)} acceptés, {summary.get('manual', 0)} manuels, "
+            f"{summary.get('intercept', 0)} interceptés, {summary.get('duplicates', 0)} doublons."
+            if summary_paths["Gouvernance"].is_file() else None),
+        "Review": lambda summary: (
+            f"{summary.get('accept', 0)} acceptés, {summary.get('reject', 0)} rejetés, "
+            f"{summary.get('manual', 0)} manuels."
+            if summary_paths["Review"].is_file() else None),
+        "Corpus": lambda summary: (
+            f"{summary.get('exported', 0)} exportés, {summary.get('excluded', 0)} exclus."
+            if summary_paths["Corpus"].is_file() else None),
+    }
+
+    lines, found_any = [], False
+    for label, present, detail in stages:
+        if present and detail is None and label in details:
+            detail = details[label](_read_summary(summary_paths[label]) or {})
+        if present and detail is None and label in artifact_paths:
+            count = _count_lines(artifact_paths[label])
+            detail = f"{count} ligne(s) enregistrée(s)." if count is not None else None
+        if present:
+            found_any = True
+        lines.append(f"- **{label}** — {'présent' if present else 'absent'}"
+                     + (f" : {detail}" if detail else ""))
+
+    if found_any:
+        missing = [label for label, present, _detail in stages if not present]
+        next_stage = next((label for label in missing if label in STAGE_PAGES), None)
+        st.markdown("\n".join(lines))
+        if next_stage:
+            st.markdown(f"**Prochaine étape suggérée :** {STAGE_PAGES[next_stage]} "
+                        f"(étape « {next_stage} » sans artefact).")
+            if st.button("Ouvrir l'étape suivante", key="btn::overview-next"):
+                st.session_state["nav"] = STAGE_PAGES[next_stage]
+                st.rerun()
+        else:
+            st.markdown("**Tous les artefacts sont présents.** Le corpus peut être exporté.")
+            if st.button("Ouvrir l'export", key="btn::overview-export"):
+                st.session_state["nav"] = "Exporter"
+                st.rerun()
+    else:
+        st.markdown(
+            "**Aucun artefact détecté.** Le dossier de sortie est vide ou absent : aucune étape "
+            "n'a encore été exécutée. Commencez par **Importer / OCR** pour extraire le texte "
+            "de vos documents.")
 
 
-def _run_chunk(files, folder, stage_output, provider, key, base_url, synthesis_model,
-               semantic, contextualize):
-    """Chunking tab: structure+semantic chunking of cleaned TXT/MD."""
-    try:
-        uploads = _collect_paths(files, "", {".txt", ".md"})
-        paths = uploads or _collect_paths(None, folder, {".txt", ".md"})
-        if not paths:
-            return None, "Upload cleaned TXT/MD files or use the folder.", []
-        config = _runtime_config(provider, key, base_url, synthesis_model,
-                                 synthesis_model=synthesis_model, stage_output=stage_output)
-        from corpus_pipeline.chunking.runner import chunk_paths
-        result = chunk_paths(paths, config, semantic=bool(semantic),
-                             contextualize=bool(contextualize))
-        output = _stage_output_path(stage_output) / "chunking"
-        status = (f"{result['documents']} documents -> {result['chunks']} chunks "
-                  f"({result['tokens']} tokens); embedder: {result['embedder']}.")
-        pass_summary = result.get("contextualization")
-        if pass_summary:
-            status += (f" Contextualized: {pass_summary['contextualized']} new, "
-                       f"{pass_summary['cached']} cached, {pass_summary['failed']} failed.")
-        return result, status, _stage_files(
-            output, ("chunks.jsonl", "chunks.export.jsonl", "judge.jsonl",
-                     "judge-summary.json", "chunking-summary.json"))
-    except STAGE_ERRORS as exc:
-        return None, f"Chunking failed: {exc}", []
+# ---------------------------------------------------------------------------
+# Importer / OCR
+# ---------------------------------------------------------------------------
+
+def _page_ocr() -> None:
+    st.title("Importer / OCR")
+    st.caption("Extraction du texte brut et OCR page à page → `ocr/`. Les pages déjà en cache "
+               "ne sont pas re-traitées. L'OCR réel appelle un service externe ; l'extraction "
+               "écrit toujours ses sorties (pas de dry-run à ce niveau).")
+
+    _ocr_provider_panel()
+
+    state = st.session_state
+    state.setdefault("ocr_folder", "data/in")
+    state.setdefault("ocr_force", False)
+    state.setdefault("ocr_preflight", False)
+    state.setdefault("ocr_force_ocr", False)
+    state.setdefault("ocr_file_workers", _DEFAULTS.file_concurrency)
+    state.setdefault("ocr_page_workers", _DEFAULTS.page_concurrency)
+    state.setdefault("ocr_ocr_workers", _DEFAULTS.ocr_concurrency)
+
+    st.file_uploader("Fichiers à importer (PDF, TXT, MD, DOCX)", type=["pdf", "txt", "md", "docx"],
+                     key="ocr_uploads", accept_multiple_files=True)
+    st.text_input("…ou chemin d'un dossier", key="ocr_folder")
+    st.number_input("Documents à la fois (0 = illimité)", key="ocr_file_workers",
+                    value=state["ocr_file_workers"], min_value=0, step=1)
+    st.number_input("Pages par document (0 = illimité)", key="ocr_page_workers",
+                    value=state["ocr_page_workers"], min_value=0, step=1)
+    st.number_input("Appels OCR au total (0 = illimité)", key="ocr_ocr_workers",
+                    value=state["ocr_ocr_workers"], min_value=0, step=1)
+    st.checkbox("Forcer le retraitement", key="ocr_force")
+    st.checkbox("Tester la connexion avant l'exécution", key="ocr_preflight")
+    st.checkbox("OCR uniquement (ignorer le texte numérique des PDF)", key="ocr_force_ocr",
+                help="Exécute l'OCR sur chaque page PDF et enregistre en Markdown avec les "
+                     "marqueurs de page d'origine.")
+
+    _settings_panel("ocr", "ocr", "Réglages OCR avancés")
+    _benchmarks_panel("ocr")
+
+    if st.button("Lancer l'extraction", key="btn::ocr-run", type="primary"):
+        root = _text("stage_root", STAGE_OUTPUT_DEFAULT)
+        files = services._materialize_uploads(state.get("ocr_uploads"))
+        updates = services._run_ocr_stream(
+            files, _text("ocr_folder"),
+            _text("ocr_provider", DEFAULT_PROVIDER), _text("ocr_api_key"),
+            _text("ocr_base_url"), _text("ocr_model"),
+            state.get("ocr_file_workers"), state.get("ocr_page_workers"),
+            state.get("ocr_ocr_workers"),
+            _flag("ocr_force"), _flag("ocr_preflight"), root, _flag("ocr_force_ocr"),
+            *_settings_values("ocr", "ocr"), *_settings_values("benchmarks", "benchmarks"))
+        live = st.container()
+        last = None
+        for update in updates:
+            last = update
+            live.empty()
+            with live:
+                st.markdown(f"**En cours —** {update[3]}")
+                log = update[5] if len(update) > 5 else ""
+                if log:
+                    st.code(log[-4000:], language=None)
+        state["result:ocr"] = last
+        st.rerun()
+
+    _render_ocr_result()
 
 
-def _run_synthesis_chunking(files, folder, dry_run, max_calls, root, provider, key,
-                            base_url, model, semantic, embedding, *settings):
-    """Share the metadata preparer, with all metadata API calls explicitly disabled."""
-    return _run_synthesis_metadata(files, folder, dry_run, False, max_calls, root, provider, key,
-                                   base_url, model, semantic, embedding, *settings)
+def _render_ocr_result() -> None:
+    stored = st.session_state.get("result:ocr")
+    if stored is None:
+        return
+    file_rows, page_rows, original, summary_text, outputs = stored[:5]
+    done = sum(1 for row in file_rows if row[1] in ("complete", "partial"))
+    skipped = sum(1 for row in file_rows if row[1] == "skipped")
+    extra = len(file_rows) - done - skipped
+    st.markdown(
+        f"**Extraction —** {_french_count(done, 'traité', 'traités')}, "
+        f"{_french_count(skipped, 'ignoré', 'ignorés')}, {extra} en échec.")
+    if file_rows:
+        st.markdown("**Par fichier**")
+        st.dataframe(_table(file_rows, ["Fichier", "Statut", "Type détecté", "Résumé du routage",
+                                        "Avertissements"]))
+    if page_rows:
+        st.markdown("**Par page**")
+        st.dataframe(_table(page_rows, ["Fichier", "Page", "Routage", "Caractères",
+                                        "Ratio valide", "Ratio image", "Avertissements", "OCR en échec"]))
+    if original:
+        with st.expander("Texte OCR / extrait directement"):
+            st.code(original[:MAX_PREVIEW_CHARS])
+    _download_buttons(outputs, "ocr")
+    with st.expander("Résumé détaillé (JSON)"):
+        st.json({"resume": summary_text, "sorties": outputs})
+    _render_benchmarks("ocr")
 
 
-with gr.Blocks(title="Corpus Processing Pipeline") as demo:
-    gr.Markdown("# Corpus processing pipeline\nOCR → Cleaning → Synthesis → Governance → Review → Corpus. Settings apply to the session only.")
-    stage_output = gr.Textbox(label="Output root for all pipeline stages", value=STAGE_OUTPUT_DEFAULT,
-                              info="Each step writes to a named subfolder. Existing outputs are not moved.")
-    with gr.Tabs():
-        with gr.Tab("1 - OCR"):
-            gr.Markdown("Raw text extraction and per-page OCR → `data/ocr/`. Cleaning runs in the next tab.")
-            with gr.Row():
-                with gr.Column(scale=1):
-                    gr.Markdown("### OCR settings (session only)")
-                    provider = gr.Dropdown(choices=provider_choices(), value=DEFAULT_PROVIDER,
-                                           label="Provider")
-                    api_key = gr.Textbox(label="API key", type="password",
-                                         placeholder="Loaded from .env")
-                    base_url = gr.Textbox(label="Base URL")
-                    model = gr.Textbox(label="Model")
-                    key_status = gr.Markdown("Select a provider to load its defaults.")
-                    test_button = gr.Button("Test connection")
-                    connection_status = gr.Textbox(label="Connection status", interactive=False)
-                with gr.Column(scale=2):
-                    uploads = gr.File(label="Upload files", file_count="multiple", type="filepath",
-                                      file_types=[".pdf", ".txt", ".md", ".docx"])
-                    folder = gr.Textbox(label="Or enter a folder path", value="data/in")
-                    with gr.Accordion("Concurrency (0 = no limit)", open=False):
-                        with gr.Row():
-                            file_workers = gr.Number(
-                                label="Documents at once", value=_DEFAULTS.file_concurrency,
-                                precision=0, minimum=0)
-                            page_workers = gr.Number(
-                                label="Pages per document", value=_DEFAULTS.page_concurrency,
-                                precision=0, minimum=0)
-                            ocr_workers = gr.Number(
-                                label="OCR calls in total", value=_DEFAULTS.ocr_concurrency,
-                                precision=0, minimum=0)
-                        gr.Markdown(
-                            "Set **Pages per document** and **OCR calls in total** to `0` to send "
-                            "every scanned page at once; set **Documents at once** to `0` to start "
-                            "every file immediately. Large bursts can exhaust memory or trigger "
-                            "provider rate limits."
-                        )
-                    with gr.Row():
-                        extract_force = gr.Checkbox(label="Force reprocess files", value=False)
-                        extract_preflight = gr.Checkbox(label="Test OCR connection before running", value=False)
-                        extract_force_ocr = gr.Checkbox(
-                            label="OCR only (ignore digital PDF text)", value=False,
-                            info="Run OCR on every PDF page and save as Markdown with original page markers.")
-                    extract_advanced = _setting_controls("ocr")
-                    run_button = gr.Button("Run extraction", variant="primary")
-                    overall_status = gr.Textbox(label="Progress and summary", interactive=False)
-                    live_log = gr.Textbox(
-                        label="Live activity", lines=16, max_lines=24,
-                        interactive=False, autoscroll=True,
-                        placeholder="Per-file and per-page events will appear here while the run is active.")
-                    gr.Markdown(
-                        "Benchmark metrics follow the option in advanced settings. "
-                        "Use the **OCR benchmarks** panel below to compare providers and models."
-                    )
-            benchmark_controls = _setting_controls("benchmarks", title="Benchmark folders")
-            file_table = gr.Dataframe(
-                headers=["File", "Status", "Detected type", "Route summary", "Warnings"],
-                label="Per-file status", interactive=False, wrap=True)
-            page_table = gr.Dataframe(
-                headers=["File", "Page", "Route", "Characters", "Valid ratio",
-                         "Image ratio", "Warnings", "OCR failed"],
-                label="PDF page report", interactive=False, wrap=True)
-            original_preview = gr.Textbox(label="OCR / directly extracted text", lines=20, max_lines=32)
-            downloads = gr.File(label="Download OCR text and routing reports", file_count="multiple")
+# ---------------------------------------------------------------------------
+# Nettoyer
+# ---------------------------------------------------------------------------
 
-            with gr.Accordion("OCR benchmarks", open=False):
-                gr.Markdown(
-                    "Every extraction writes per-document metrics and appends to the history. "
-                    "This panel compares runs grouped by provider and model. "
-                    "Reference-based CER/WER requires a corrected `<source-stem>.txt` in the reference folder."
-                )
-                with gr.Row():
-                    bench_refresh = gr.Button("Refresh comparison", variant="primary", scale=1)
-                gr.Markdown("Reads the shared benchmark history folder selected above.")
-                bench_status = gr.Textbox(label="History status", interactive=False)
-                bench_leader = gr.Markdown("Refresh to compare saved runs.")
-                bench_table = gr.Dataframe(
-                    headers=["Provider", "Model", "Docs", "With ref", "OCR pages", "OCR attempts",
-                             "Fail rate", "Pages/min", "Mean wall s", "Valid ratio",
-                             "CER", "CER precision", "CER recall", "CER F1", "WER",
-                             "Raw CER", "CER gain"],
-                    label="Provider/model comparison", interactive=False, wrap=True)
-                bench_comparison = gr.JSON(label="Comparison details")
-                bench_downloads = gr.File(label="Benchmark artifacts", file_count="multiple")
+def _page_cleaning() -> None:
+    st.title("Nettoyer")
+    st.caption("Nettoyage de format et corrections déterministes → `cleaning/`. Aucun appel "
+               "modèle ; le nettoyage agit sur le texte déjà extrait (il ne re-traite pas l'OCR).")
 
-        with gr.Tab("2 - Cleaning"):
-            gr.Markdown("Format cleaning + deterministic semantic correction → `data/cleaning/`. No model calls.")
-            clean_uploads = gr.File(label="OCR text files", file_count="multiple", type="filepath", file_types=[".txt", ".md"])
-            clean_folder = gr.Textbox(label="Or OCR text folder", value="data/ocr")
-            with gr.Row():
-                clean_format = gr.Checkbox(label="Enable format cleaning", value=True)
-                clean_force = gr.Checkbox(label="Force cleaning again", value=False)
-            clean_controls = _setting_controls("cleaning", title="Semantic correction, languages and page markers")
-            clean_run = gr.Button("Run Cleaning", variant="primary")
-            clean_status = gr.Textbox(label="Cleaning status", interactive=False)
-            clean_summary = gr.JSON(label="Cleaning counters and summary")
-            with gr.Row():
-                clean_before = gr.Textbox(label="Before Cleaning", lines=18)
-                clean_after = gr.Textbox(label="After Cleaning", lines=18)
-            clean_downloads = gr.File(label="Cleaned text and reports", file_count="multiple")
+    state = st.session_state
+    state.setdefault("clean_format", True)
+    state.setdefault("clean_force", False)
 
-        with gr.Tab("3 - Synthesis"):
-            gr.Markdown("Chunking → Metadata → Question agent → Answer agent. Exports follow the JORADP field names.")
-            with gr.Accordion("Text generation provider for Synthesis, Metadata and LLM Review", open=False):
-                with gr.Row():
-                    gen_provider = gr.Dropdown(choices=GENERATION_PROVIDERS, value=GENERATION_DEFAULT,
-                                               label="Provider", scale=1)
-                    gen_api_key = gr.Textbox(label="API key", type="password",
-                                             placeholder="Loaded from .env", scale=1)
-                    gen_base_url = gr.Textbox(label="Base URL", scale=1)
-                    gen_model = gr.Textbox(label="Text model (SYNTHESIS_MODEL)", scale=1)
-                gen_status = gr.Markdown("Set a text-capable model; the OCR vision model is not reused.")
-                generation_controls = _setting_controls("generation", title="Generation request timeout and retries")
+    st.file_uploader("Fichiers nettoyés (TXT/MD)", type=["txt", "md"], key="clean_uploads",
+                     accept_multiple_files=True)
+    st.caption("Dossier par défaut : sortie OCR. " + _SUGGESTED_HINT)
+    st.checkbox("Appliquer le nettoyage de format", key="clean_format")
+    st.checkbox("Forcer le retraitement", key="clean_force")
 
-            with gr.Accordion("1. Chunking", open=True):
-                gr.Markdown("Create ordered source chunks. This step makes no metadata model calls.")
-                with gr.Row():
-                    with gr.Column():
-                        meta_uploads = gr.File(label="Cleaned TXT/MD", file_count="multiple", type="filepath",
-                                               file_types=[".txt", ".md"])
-                        meta_folder = gr.Textbox(label="Or folder of cleaned files", value="data/cleaning")
-                        meta_chunker = gr.Dropdown(
-                            choices=[("Deterministic recursive", "recursive"),
-                                     ("Chonkie SemanticChunker", "semantic"),
-                                     ("Chonkie NeuralChunker", "neural")],
-                            value=_DEFAULTS.metadata_chunker, label="Chunker",
-                            info="Select the chunking strategy; deterministic fallback remains available.")
-                        meta_embedding_model = gr.Dropdown(
-                            choices=list(dict.fromkeys(EMBEDDING_PRESETS +
-                                                        ([_DEFAULTS.metadata_embedding_model] if _DEFAULTS.metadata_embedding_model else []))),
-                            value=_DEFAULTS.metadata_embedding_model or None, label="Embedding model",
-                            allow_custom_value=True, visible=_DEFAULTS.metadata_chunker == "semantic",
-                            info="The local:// preset loads Qwen3-Embedding-8B through sentence-transformers (requirements-embedding.txt, HF cache; LOCAL_EMBEDDING_* tune style/device/dimensions). Other Chonkie-compatible IDs and local paths are also accepted.")
-                        meta_neural_model = gr.Dropdown(
-                            label="Neural model (supported by Chonkie 1.7.0)",
-                            choices=list(NEURAL_SUPPORTED_MODELS),
-                            value=(_DEFAULTS.metadata_neural_model if _DEFAULTS.metadata_neural_model in NEURAL_SUPPORTED_MODELS
-                                   else NEURAL_SUPPORTED_MODELS[1]),
-                            info="Chonkie 1.7.0 accepts only these three model IDs.",
-                            visible=_DEFAULTS.metadata_chunker == "neural")
-                        meta_neural_device = gr.Textbox(
-                            label="Neural device_map", value=_DEFAULTS.metadata_neural_device,
-                            info="For example: cpu, cuda, or cuda:0.",
-                            visible=_DEFAULTS.metadata_chunker == "neural")
-                        meta_neural_min_chars = gr.Number(
-                            label="Neural minimum characters per chunk", value=_DEFAULTS.metadata_neural_min_chars,
-                            precision=0, minimum=1, visible=_DEFAULTS.metadata_chunker == "neural")
-                        meta_chunk_legal = gr.Checkbox(
-                            label="Use selected chunker for recognized legal documents",
-                            value=_DEFAULTS.metadata_chunk_legal_documents,
-                            info="Off: keep detected article boundaries. On: selected chunker takes priority; chunks may span several articles.")
-                    with gr.Column():
-                        meta_dry_run = gr.Checkbox(label="Dry run (no provider/embedding calls)", value=True)
-                        meta_chunking_controls = _setting_controls(
-                            "metadata_chunking", title="Chunking parameters",
-                            visibility={
-                                "metadata_semantic_threshold": _DEFAULTS.metadata_chunker == "semantic",
-                                "metadata_similarity_window": _DEFAULTS.metadata_chunker == "semantic",
-                                "metadata_delimiters": _DEFAULTS.metadata_chunker == "semantic",
-                                "metadata_include_delim": _DEFAULTS.metadata_chunker == "semantic",
-                                "metadata_chunk_tokens": _DEFAULTS.metadata_chunker != "neural",
-                            })
-                        gr.Markdown("Chunk order is preserved; noncontiguous merging stays disabled.")
-                        chunk_run = gr.Button("1. Create / refresh chunks", variant="primary")
-                    token_limit_control = meta_chunking_controls[1]
-                    semantic_only_controls = [meta_chunking_controls[i] for i in (0, 3, 4, 5)]
+    _settings_panel("cleaning", "clean", "Réglages de nettoyage avancés")
 
-                    def _chunker_visibility(selected):
-                        semantic = selected == "semantic"
-                        neural = selected == "neural"
-                        return [gr.update(visible=semantic), *[gr.update(visible=semantic) for _ in semantic_only_controls],
-                                gr.update(visible=selected != "neural"),
-                                gr.update(visible=neural), gr.update(visible=neural), gr.update(visible=neural)]
+    if st.button("Lancer le nettoyage", key="btn::clean-run", type="primary"):
+        root = _text("stage_root", STAGE_OUTPUT_DEFAULT)
+        files = services._materialize_uploads(state.get("clean_uploads"))
+        st.session_state["result:clean"] = services._run_cleaning(
+            files, _text("clean_folder"), root, _flag("clean_format"), _flag("clean_force"),
+            *_settings_values("cleaning", "clean"))
 
-                    meta_chunker.change(_chunker_visibility, inputs=[meta_chunker],
-                                        outputs=[meta_embedding_model, *semantic_only_controls, token_limit_control,
-                                                 meta_neural_model, meta_neural_device, meta_neural_min_chars])
-                chunk_eval_path = gr.Textbox(label="Chunks JSONL to evaluate",
-                                             value="data/synthesis/chunking/chunks.jsonl")
-                with gr.Row():
-                    chunk_judge_mode = gr.Dropdown(
-                        label="Judge mode", choices=["heuristic", "llm"],
-                        value=_DEFAULTS.chunk_judge_mode,
-                        info="Offline structural heuristic needs no API key; LLM uses the configured text model.")
-                    chunk_judge_budget = gr.Number(label="Judge call budget (0 = deterministic only)", value=100,
-                                                   minimum=0, precision=0)
-                    chunk_evaluate = gr.Button("Evaluate chunk quality")
-                chunk_repair_enabled = gr.Checkbox(
-                    label="Repair defective chunk boundaries after evaluation",
-                    value=_DEFAULTS.chunk_repair_enabled)
-                chunk_repair_budget = gr.Number(
-                    label="Additional repair / re-evaluation call budget",
-                    value=_DEFAULTS.chunk_repair_max_calls, minimum=0, precision=0,
-                    interactive=_DEFAULTS.chunk_repair_enabled)
-                chunk_repair_enabled.change(
-                    lambda enabled: gr.update(interactive=bool(enabled)),
-                    inputs=[chunk_repair_enabled], outputs=[chunk_repair_budget])
-                chunk_eval_status = gr.Textbox(label="Chunk evaluation status", interactive=False)
-                chunk_eval_summary = gr.JSON(label="Chunk quality report")
-                chunk_eval_downloads = gr.File(label="Evaluation, referrals, and optional repair artifacts", file_count="multiple")
-                chunk_status = gr.Textbox(label="Chunking status", interactive=False)
-                chunk_summary = gr.JSON(label="Chunking plan / summary")
-                chunk_downloads = gr.File(label="Chunking artifacts", file_count="multiple")
+    stored = st.session_state.get("result:clean")
+    if stored is not None:
+        summary, status, before, after, outputs = stored
+        if summary is None:
+            st.error(status)
+        else:
+            st.markdown(f"**Statut —** {status}")
+            left, right = st.columns(2)
+            with left:
+                st.markdown("**Avant**")
+                st.code((before or "")[:MAX_PREVIEW_CHARS])
+            with right:
+                st.markdown("**Après**")
+                st.code((after or "")[:MAX_PREVIEW_CHARS])
+            with st.expander("Détails JSON"):
+                st.json(summary)
+            _download_buttons(outputs, "clean")
 
-            with gr.Accordion("2. Metadata extraction", open=True):
-                gr.Markdown("Discover evidence-backed, open-ended metadata. Legal syntax preserves structure; content metadata comes from the enabled model.")
-                with gr.Row():
-                    meta_model = gr.Textbox(label="Metadata text model (METADATA_MODEL)", value=_DEFAULTS.metadata_model)
-                    meta_live = gr.Checkbox(label="Enable metadata model calls", value=_DEFAULTS.metadata_llm_enabled)
-                    meta_max_calls = gr.Number(label="Maximum metadata model calls", value=_DEFAULTS.metadata_max_calls,
-                                               minimum=1, precision=0)
-                meta_extraction_controls = _setting_controls("metadata_extraction", title="Metadata extraction parameters")
-                meta_advanced = [*meta_chunking_controls, *meta_extraction_controls]
-                meta_run = gr.Button("2. Extract metadata and refresh chunks", variant="primary")
-                meta_status = gr.Textbox(label="Metadata status", interactive=False)
-                meta_summary = gr.JSON(label="Metadata plan / summary")
-                meta_fields = gr.Dataframe(headers=["Field", "Type", "Scope", "Documents", "Status", "Min confidence", "ID"],
-                                            label="Discovered field registry", interactive=False, wrap=True)
-                meta_queue = gr.Dataframe(headers=["Source", "Label", "Status", "Reason"], label="Optional review queue",
-                                           interactive=False, wrap=True)
-                meta_downloads = gr.File(label="Metadata artifacts", file_count="multiple")
-                with gr.Row():
-                    meta_quality_path = gr.Textbox(label="Metadata documents JSONL",
-                                                   value="data/synthesis/metadata/documents.jsonl")
-                    meta_judge_budget = gr.Number(label="Judge call budget (0 = deterministic only)", value=100,
-                                                  minimum=0, precision=0)
-                    meta_quality_evaluate = gr.Button("Evaluate metadata quality")
-                meta_quality_status = gr.Textbox(label="Metadata quality status", interactive=False)
-                meta_quality_summary = gr.JSON(label="Metadata quality report")
-                with gr.Accordion("Compare metadata against annotations", open=False):
-                    meta_reference = gr.File(label="Annotated reference JSONL", file_count="single",
-                                             type="filepath", file_types=[".jsonl"])
-                    meta_evaluation_controls = _setting_controls("evaluation", title="Evaluation thresholds")
-                    meta_evaluate = gr.Button("Run annotated metadata evaluation")
-                    meta_eval_status = gr.Textbox(label="Evaluation status", interactive=False)
-                    meta_eval_summary = gr.JSON(label="Annotation comparison results")
 
-            with gr.Accordion("3–4. Question and answer generation", open=True):
-                gr.Markdown("Select the original chunks, a referral-only file, or an accepted `chunks-repaired.jsonl` explicitly. No output is selected automatically; QA checkpoints follow the exact chunk text and provenance.")
-                synth_artifact_choice = gr.Dropdown(
-                    label="Choose the chunks supplied to the agents",
-                    choices=["Original chunks", "Chunks with referrals", "Repaired chunks", "Custom path / upload"],
-                    value="Original chunks")
-                with gr.Row():
-                    with gr.Column(scale=1):
-                        synth_uploads = gr.File(label="Upload saved chunks JSONL", file_count="multiple", type="filepath",
-                                                file_types=[".jsonl"])
-                        synth_folder = gr.Textbox(label="Or saved chunks JSONL path",
-                                                  value="data/synthesis/chunking/chunks.jsonl")
-                    with gr.Column(scale=1):
-                        synth_max_samples = gr.Number(label="Maximum units", value=_DEFAULTS.synthesis_max_samples,
-                                                      precision=0, minimum=1)
-                        synth_dry_run = gr.Checkbox(label="Dry run (no model calls)", value=True)
-                        agent_controls = _setting_controls("agents", title="Question / answer parameters")
-                        synth_questions_only = gr.State(False)
-                        questions_only_state = gr.State(True)
-                        question_run = gr.Button("3. Generate questions")
-                        synth_run = gr.Button("4. Generate answers (reuse saved questions)", variant="primary")
-                def _choose_chunk_artifact(choice, root):
-                    names = {"Original chunks": "chunks.jsonl", "Chunks with referrals": "chunks-referred.jsonl",
-                             "Repaired chunks": "chunks-repaired.jsonl"}
-                    if choice not in names:
-                        return gr.update(), gr.update()
-                    path = Path((root or "").strip() or "data") / "synthesis" / "chunking" / names[choice]
-                    return str(path), None
+# ---------------------------------------------------------------------------
+# Préparer les contenus (chunking, métadonnées, questions, thèmes)
+# ---------------------------------------------------------------------------
 
-                synth_artifact_choice.change(_choose_chunk_artifact, inputs=[synth_artifact_choice, stage_output],
-                                             outputs=[synth_folder, synth_uploads])
-                synth_status = gr.Textbox(label="Generation status", interactive=False)
-                synth_summary = gr.JSON(label="Generation run details")
-                synth_downloads = gr.File(label="Generation artifacts", file_count="multiple")
-                with gr.Row():
-                    qa_quality_path = gr.Textbox(label="Generated QA JSONL",
-                                                 value="data/synthesis/qa.jsonl")
-                    qa_judge_budget = gr.Number(label="Judge call budget (0 = deterministic only)", value=100,
-                                                minimum=0, precision=0)
-                    qa_quality_evaluate = gr.Button("Evaluate question / answer quality")
-                qa_quality_status = gr.Textbox(label="QA quality status", interactive=False)
-                qa_quality_summary = gr.JSON(label="Question / answer quality report")
-            with gr.Accordion("Optional document theme discovery", open=False):
-                gr.Markdown("Discover and group themes from the cleaned files selected above; this never replaces generated QA.")
-                synth_screening_mode = gr.State("automatic")
-                synth_topics_only = gr.State(True)
-                synth_overrides_path = gr.Textbox(label="Manual overrides JSON (optional)", value=MANUAL_OVERRIDES_DEFAULT)
-                synth_topic_max_calls = gr.Number(label="Maximum theme model calls", value=_DEFAULTS.topic_max_calls, precision=0, minimum=1)
-                synth_advanced = _setting_controls("synthesis", title="Theme discovery parameters")
-                topic_run = gr.Button("Discover document themes")
-                topic_status = gr.Textbox(label="Theme status", interactive=False)
-                topic_summary = gr.JSON(label="Theme plan / summary")
-                topic_downloads = gr.File(label="Theme artifacts", file_count="multiple")
-                synth_topic_groups = gr.Dataframe(headers=["Discovered theme", "Documents", "Member files"],
-                                                  label="Automatic theme groups", interactive=False, wrap=True)
+_SUGGESTED_HINT = ("modifiable dans la barre latérale → **Entrées suggérées**.")
 
-        with gr.Tab("4 - Governance"):
-            gr.Markdown(
-                "Screen, deduplicate, and route QA candidates into pass, manual, intercept, "
-                "and duplicate buckets. This stage is offline and makes no model calls."
-            )
-            dialect_controls = _setting_controls("governance", title="Language and dialect settings (shared with Review)")
-            with gr.Row():
-                with gr.Column(scale=1):
-                    gov_uploads = gr.File(
-                        label="Upload QA JSONL", file_count="multiple", type="filepath",
-                        file_types=[".jsonl"])
-                    gov_path = gr.Textbox(
-                        label="Or JSONL path",
-                        value=str(Path(STAGE_OUTPUT_DEFAULT) / "synthesis" / "qa.jsonl"))
-                with gr.Column(scale=1):
-                    gr.Markdown("Uses the shared language/dialect settings in this tab.")
-                    gov_run = gr.Button("Run governance", variant="primary")
-            gov_status = gr.Textbox(label="Governance summary", interactive=False)
-            gov_summary = gr.JSON(label="Bucket counts")
-            gov_downloads = gr.File(label="Governance artifacts", file_count="multiple")
 
-        with gr.Tab("5 - Review"):
-            gr.Markdown(
-                "Score and route governed records. Offline review is deterministic; enable LLM "
-                "review to use the text generation settings in Synthesis."
-            )
-            with gr.Row():
-                with gr.Column(scale=1):
-                    rev_uploads = gr.File(
-                        label="Upload governed JSONL", file_count="multiple", type="filepath",
-                        file_types=[".jsonl"])
-                    rev_path = gr.Textbox(
-                        label="Or JSONL path",
-                        value=str(Path(STAGE_OUTPUT_DEFAULT) / "governance" / "pass.jsonl"))
-                with gr.Column(scale=1):
-                    rev_llm = gr.Checkbox(
-                        label="Enable model review and repair", value=_DEFAULTS.review_llm_enabled,
-                        info="Requires a text model in the generation settings.")
-                    gr.Markdown("Uses the shared language/dialect settings in Governance.")
-                    rev_advanced = _setting_controls("review")
-                    rev_run = gr.Button("Run review", variant="primary")
-            rev_status = gr.Textbox(label="Review summary", interactive=False)
-            rev_summary = gr.JSON(label="Decision counts")
-            rev_downloads = gr.File(label="Review artifacts", file_count="multiple")
-            with gr.Accordion("Independent quality evaluation", open=True):
-                gr.Markdown("A second judge assesses whether the saved review decisions and rationales fit the QA and source. This does not change review outputs.")
-                with gr.Row():
-                    review_quality_path = gr.Textbox(label="Review audit JSONL",
-                                                     value="data/review/audit.jsonl")
-                    review_judge_budget = gr.Number(label="Judge call budget (0 = no model calls)", value=100,
-                                                    minimum=0, precision=0)
-                    review_quality_evaluate = gr.Button("Evaluate review quality")
-                review_quality_status = gr.Textbox(label="Review evaluation status", interactive=False)
-                review_quality_summary = gr.JSON(label="Independent review quality report")
+def _page_prepare() -> None:
+    st.title("Préparer les contenus")
+    st.caption("Découpage, métadonnées et agents de questions-réponses → `synthesis/`. "
+               "Les actions live appellent un fournisseur de texte : le dry-run (activé par "
+               "défaut) ne fait aucun appel modèle.")
 
-        with gr.Tab("6 - Corpus"):
-            gr.Markdown("Export accepted records to `data/corpus/corpus.jsonl` (instruction / input / output). Manual and rejected records are excluded.")
-            corpus_uploads = gr.File(label="Accepted review JSONL", file_count="multiple", type="filepath", file_types=[".jsonl"])
-            corpus_path = gr.Textbox(label="Or accepted review JSONL path", value="data/review/accepted.jsonl")
-            corpus_run = gr.Button("Export Corpus", variant="primary")
-            corpus_status = gr.Textbox(label="Corpus status", interactive=False)
-            corpus_summary = gr.JSON(label="Corpus summary")
-            corpus_downloads = gr.File(label="Training corpus, provenance and summary", file_count="multiple")
+    state = st.session_state
+    root = Path(_text("stage_root", STAGE_OUTPUT_DEFAULT)).expanduser()
 
-        with gr.Tab("7 - Chunking"):
-            gr.Markdown(
-                "Structure-aware and semantic chunking of cleaned TXT/MD with deterministic "
-                "context headers and exact source provenance. Sentence boundaries come from "
-                "SaT when available (deterministic fallback otherwise); semantic valleys use "
-                "the local embedder (LOCAL_EMBEDDING_MODEL). Contextualization rewrites each "
-                "chunk with the text model and caches results by content hash."
-            )
-            with gr.Row():
-                with gr.Column(scale=1):
-                    chunk_stage_uploads = gr.File(
-                        label="Upload cleaned TXT/MD", file_count="multiple",
-                        type="filepath", file_types=[".txt", ".md"])
-                    chunk_stage_folder = gr.Textbox(
-                        label="Or folder of cleaned files",
-                        placeholder="e.g. data/out (leave blank when uploading)")
-                    chunk_stage_semantic = gr.Checkbox(
-                        label="Semantic boundaries (local embedder)", value=True,
-                        info="Falls back to structural chunking when no embedder loads.")
-                    chunk_stage_contextualize = gr.Checkbox(
-                        label="LLM contextualization pass (cached)", value=False,
-                        info="Requires a text model in the generation settings.")
-                    chunk_stage_output = gr.Textbox(label="Stage output folder",
-                                                    value=STAGE_OUTPUT_DEFAULT)
-                    chunk_stage_run = gr.Button("Run chunking", variant="primary")
-                with gr.Column(scale=1):
-                    chunk_stage_status = gr.Textbox(label="Chunking summary", interactive=False)
-                    chunk_stage_summary = gr.JSON(label="Run details")
-                    chunk_stage_downloads = gr.File(label="Chunk artifacts", file_count="multiple")
+    state.setdefault("prep_chunker", _DEFAULTS.metadata_chunker)
+    state.setdefault("prep_chunk_legal", _DEFAULTS.metadata_chunk_legal_documents)
+    state.setdefault("prep_dry_run", True)
+    state.setdefault("prep_max_calls", _DEFAULTS.metadata_max_calls)
+    state.setdefault("prep_meta_model", _DEFAULTS.metadata_model)
+    state.setdefault("prep_neural_model", _DEFAULTS.metadata_neural_model)
+    state.setdefault("prep_neural_device", _DEFAULTS.metadata_neural_device)
+    state.setdefault("prep_neural_min_chars", _DEFAULTS.metadata_neural_min_chars)
+    state.setdefault("prep_embedding", _DEFAULTS.metadata_embedding_model)
+    state.setdefault("prep_artifact", "Chunks originaux")
+    state.setdefault("prep_max_samples", _DEFAULTS.synthesis_max_samples)
+    state.setdefault("prep_qa_dry_run", True)
+    state.setdefault("prep_topic_max_calls", _DEFAULTS.topic_max_calls)
+    state.setdefault("prep_overrides", MANUAL_OVERRIDES_DEFAULT)
+    state.setdefault("chunk7_folder", "")
+    state.setdefault("chunk7_semantic", bool(_DEFAULTS.chunk_semantic))
+    state.setdefault("chunk7_contextualize", bool(_DEFAULTS.chunk_contextualize))
 
-    provider_defaults = [base_url, model, api_key, key_status]
-    provider.change(_provider_defaults, inputs=[provider], outputs=provider_defaults)
-    demo.load(_provider_defaults, inputs=[provider], outputs=provider_defaults)
-    test_button.click(_test_connection, inputs=[provider, api_key, base_url, model],
-                      outputs=[connection_status])
-    run_button.click(_run_ocr_stream, inputs=[uploads, folder, provider, api_key, base_url, model,
-                                           file_workers, page_workers, ocr_workers,
-                                           extract_force, extract_preflight, stage_output, extract_force_ocr,
-                                          *extract_advanced, *benchmark_controls],
-                     outputs=[file_table, page_table, original_preview,
-                              overall_status, downloads, live_log])
+    # --- Découpage pour la synthèse (actions distinctes : chunks puis métadonnées) ---
+    st.subheader("Découpage et métadonnées")
+    st.file_uploader("Fichiers à préparer (TXT/MD)", type=["txt", "md"], key="prep_uploads",
+                     accept_multiple_files=True)
+    st.caption("Dossier par défaut : sortie nettoyage. " + _SUGGESTED_HINT)
+    st.selectbox("Stratégie de découpage", options=list(CHUNKER_LABELS), key="prep_chunker",
+                 format_func=CHUNKER_LABELS.__getitem__)
+    if state["prep_chunker"] == "neural":
+        neural_options = list(dict.fromkeys([*NEURAL_SUPPORTED_MODELS,
+                                             _DEFAULTS.metadata_neural_model]))
+        st.selectbox("Modèle NeuralChunker", options=neural_options, key="prep_neural_model")
+        st.text_input("Périphérique NeuralChunker", key="prep_neural_device")
+        st.number_input("Taille minimale (caractères)", key="prep_neural_min_chars",
+                        value=state["prep_neural_min_chars"], min_value=0, step=1)
+    if state["prep_chunker"] == "semantic":
+        embedding_options = list(dict.fromkeys(
+            [*EMBEDDING_PRESETS, _DEFAULTS.metadata_embedding_model or ""]))
+        st.selectbox("Modèle d'embeddings", options=embedding_options, key="prep_embedding")
+    st.checkbox("Appliquer le chunker sélectionné aux documents juridiques reconnus",
+                key="prep_chunk_legal")
 
-    clean_run.click(_run_cleaning,
-                    inputs=[clean_uploads, clean_folder, stage_output, clean_format, clean_force, *clean_controls],
-                    outputs=[clean_summary, clean_status, clean_before, clean_after, clean_downloads])
-    synth_run.click(_run_synthesis_agents,
-                    inputs=[synth_uploads, synth_folder, synth_max_samples, synth_dry_run, stage_output,
-                            gen_provider, gen_api_key, gen_base_url, gen_model, synth_questions_only,
-                            *agent_controls, *generation_controls],
-                    outputs=[synth_summary, synth_status, synth_downloads])
-    question_run.click(_run_synthesis_agents,
-                    inputs=[synth_uploads, synth_folder, synth_max_samples, synth_dry_run, stage_output,
-                            gen_provider, gen_api_key, gen_base_url, gen_model, questions_only_state,
-                            *agent_controls, *generation_controls],
-                    outputs=[synth_summary, synth_status, synth_downloads])
-    corpus_run.click(_run_corpus, inputs=[corpus_uploads, corpus_path, stage_output],
-                     outputs=[corpus_summary, corpus_status, corpus_downloads])
-    chunk_stage_run.click(
-        _run_chunk,
-        inputs=[chunk_stage_uploads, chunk_stage_folder, chunk_stage_output,
-                gen_provider, gen_api_key, gen_base_url, gen_model,
-                chunk_stage_semantic, chunk_stage_contextualize],
-        outputs=[chunk_stage_summary, chunk_stage_status, chunk_stage_downloads])
+    chunker = state["prep_chunker"]
+    visibility = {
+        "metadata_semantic_threshold": chunker == "semantic",
+        "metadata_similarity_window": chunker == "semantic",
+        "metadata_delimiters": chunker == "semantic",
+        "metadata_include_delim": chunker == "semantic",
+        "metadata_chunk_tokens": chunker != "neural",
+    }
+    with st.expander("Paramètres de découpage avancés"):
+        _settings_panel("metadata_chunking", "mc", "Découpage (métadonnées)", visibility)
+        _settings_panel("metadata_extraction", "me", "Extraction de métadonnées")
+    _generation_panel()
 
-    generation_defaults = [gen_base_url, gen_model, gen_api_key, gen_status]
-    gen_provider.change(_generation_defaults, inputs=[gen_provider], outputs=generation_defaults)
-    demo.load(_generation_defaults, inputs=[gen_provider], outputs=generation_defaults)
+    col_dry, col_calls = st.columns(2)
+    with col_dry:
+        st.checkbox("Dry-run (aucun appel modèle)", key="prep_dry_run")
+    with col_calls:
+        st.number_input("Appels modèle maximum", key="prep_max_calls",
+                        value=state["prep_max_calls"], min_value=1, step=1)
 
-    topic_run.click(
-        _run_synthesis,
-        inputs=[meta_uploads, meta_folder, synth_overrides_path,
-                synth_max_samples, synth_dry_run, stage_output,
-                gen_provider, gen_api_key, gen_base_url, gen_model,
-                synth_screening_mode, synth_topics_only, synth_topic_max_calls, *synth_advanced, *generation_controls],
-        outputs=[topic_summary, topic_status, topic_downloads]).then(
-            _topic_group_rows, inputs=[stage_output, synth_screening_mode],
-            outputs=[synth_topic_groups])
+    if st.button("Créer / rafraîchir les chunks", key="btn::prep-chunks", type="primary"):
+        files = services._materialize_uploads(state.get("prep_uploads"))
+        st.session_state["result:prep_chunks"] = services._run_synthesis_chunking(
+            files, _text("prep_folder"), _flag("prep_dry_run"), state["prep_max_calls"],
+            _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("gen_model"),
+            chunker, state.get("prep_embedding", ""), state["prep_chunk_legal"],
+            state.get("prep_neural_model", ""), _text("prep_neural_device"),
+            state.get("prep_neural_min_chars", 0),
+            *_settings_values("metadata_chunking", "mc"),
+            *_settings_values("metadata_extraction", "me"),
+            *_settings_values("generation", "gen"))
+    _render_metadata_result("prep_chunks")
 
-    chunk_run.click(
-        _run_synthesis_chunking,
-        inputs=[meta_uploads, meta_folder, meta_dry_run, meta_max_calls, stage_output,
-                gen_provider, gen_api_key, gen_base_url, meta_model, meta_chunker,
-                meta_embedding_model, meta_chunk_legal, meta_neural_model, meta_neural_device, meta_neural_min_chars,
-                *meta_advanced, *generation_controls],
-        outputs=[meta_summary, meta_status, meta_fields, meta_queue, meta_downloads])
-    chunk_evaluate.click(
-        lambda path, root, provider, key, base_url, model, budget, repair, repair_budget, chars, tokens, judge_mode:
-            _run_llm_quality_evaluation("chunks", path, root, provider, key, base_url, model,
-                                        budget, repair, repair_budget, chars, tokens, judge_mode),
-        inputs=[chunk_eval_path, stage_output, gen_provider, gen_api_key, gen_base_url, gen_model,
-                chunk_judge_budget, chunk_repair_enabled, chunk_repair_budget,
-                meta_chunking_controls[2], meta_chunking_controls[1], chunk_judge_mode],
-        outputs=[chunk_eval_summary, chunk_eval_status, chunk_eval_downloads])
-    meta_run.click(
-        _run_synthesis_metadata,
-        inputs=[meta_uploads, meta_folder, meta_dry_run, meta_live, meta_max_calls, stage_output,
-                gen_provider, gen_api_key, gen_base_url, meta_model, meta_chunker,
-                meta_embedding_model, meta_chunk_legal, meta_neural_model, meta_neural_device, meta_neural_min_chars,
-                *meta_advanced, *generation_controls],
-        outputs=[meta_summary, meta_status, meta_fields, meta_queue, meta_downloads])
-    meta_evaluate.click(
-        lambda reference, root, *values: _run_metadata_evaluation(reference, str(_stage_output_path(root) / "synthesis"), *values),
-        inputs=[meta_reference, stage_output, *meta_evaluation_controls],
-        outputs=[meta_eval_summary, meta_eval_status])
-    meta_quality_evaluate.click(
-        lambda path, root, provider, key, base_url, model, budget:
-            _run_llm_quality_evaluation("metadata", path, root, provider, key, base_url, model, budget)[:2],
-        inputs=[meta_quality_path, stage_output, gen_provider, gen_api_key, gen_base_url, gen_model, meta_judge_budget],
-        outputs=[meta_quality_summary, meta_quality_status])
-    qa_quality_evaluate.click(
-        lambda path, root, provider, key, base_url, model, budget:
-            _run_llm_quality_evaluation("qa", path, root, provider, key, base_url, model, budget)[:2],
-        inputs=[qa_quality_path, stage_output, gen_provider, gen_api_key, gen_base_url, gen_model, qa_judge_budget],
-        outputs=[qa_quality_summary, qa_quality_status])
+    st.markdown("**Extraire les métadonnées et rafraîchir les chunks** — nécessite un "
+                "fournisseur de texte pour l'extraction LLM (le dry-run reste sans appel).")
+    st.text_input("Modèle de métadonnées (METADATA_MODEL)", key="prep_meta_model")
+    state.setdefault("prep_live_metadata", False)
+    st.checkbox("Extraction LLM (sinon dry-run)", key="prep_live_metadata")
+    if st.button("Extraire les métadonnées et rafraîchir les chunks", key="btn::prep-metadata"):
+        files = services._materialize_uploads(state.get("prep_uploads"))
+        st.session_state["result:prep_metadata"] = services._run_synthesis_metadata(
+            files, _text("prep_folder"), _flag("prep_dry_run"), _flag("prep_live_metadata"),
+            state["prep_max_calls"], _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("prep_meta_model"),
+            chunker, state.get("prep_embedding", ""), state["prep_chunk_legal"],
+            state.get("prep_neural_model", ""), _text("prep_neural_device"),
+            state.get("prep_neural_min_chars", 0),
+            *_settings_values("metadata_chunking", "mc"),
+            *_settings_values("metadata_extraction", "me"),
+            *_settings_values("generation", "gen"))
+    _render_metadata_result("prep_metadata")
 
-    gov_run.click(
-        _run_governance,
-        inputs=[gov_uploads, gov_path, stage_output, *dialect_controls],
-        outputs=[gov_summary, gov_status, gov_downloads])
+    # --- Questions / réponses (sous-actions distinctes) ---
+    st.subheader("Agents de questions-réponses")
+    st.markdown("Hors dry-run, chaque unité sélectionnée déclenche un appel au fournisseur "
+                "de texte (coût possible). Le dry-run affiche les unités et le plan sans appel.")
+    st.selectbox("Chunks fournis aux agents",
+                 options=[*ARTIFACT_FILES.keys(), "Chemin personnalisé / import"],
+                 key="prep_artifact")
+    st.caption("Chemin des chunks : " + _SUGGESTED_HINT)
+    st.file_uploader("…ou importez un JSONL de chunks", type=["jsonl"], key="prep_qa_uploads")
+    st.number_input("Échantillon maximum (0 = tous)", key="prep_max_samples",
+                    value=state["prep_max_samples"], min_value=0, step=1)
+    st.checkbox("Dry-run (aucun appel modèle)", key="prep_qa_dry_run")
+    _settings_panel("agents", "ag", "Paramètres questions/réponses")
 
-    rev_run.click(
-        _run_review,
-        inputs=[rev_uploads, rev_path, rev_llm, stage_output,
-                gen_provider, gen_api_key, gen_base_url, gen_model, *rev_advanced, *dialect_controls, *generation_controls],
-        outputs=[rev_summary, rev_status, rev_downloads])
-    review_quality_evaluate.click(
-        lambda path, root, provider, key, base_url, model, budget:
-            _run_llm_quality_evaluation("review", path, root, provider, key, base_url, model, budget)[:2],
-        inputs=[review_quality_path, stage_output, gen_provider, gen_api_key, gen_base_url, gen_model,
-                review_judge_budget],
-        outputs=[review_quality_summary, review_quality_status])
+    col_q, col_a = st.columns(2)
+    with col_q:
+        if st.button("Générer les questions", key="btn::prep-questions", type="primary"):
+            files = services._materialize_uploads(state.get("prep_qa_uploads"))
+            st.session_state["result:prep_questions"] = services._run_synthesis_agents(
+                files, _text("prep_path"), state["prep_max_samples"], _flag("prep_qa_dry_run"),
+                _text("stage_root", STAGE_OUTPUT_DEFAULT),
+                _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+                _text("gen_base_url"), _text("gen_model"), True,
+                *_settings_values("agents", "ag"), *_settings_values("generation", "gen"))
+    with col_a:
+        if st.button("Générer les réponses", key="btn::prep-answers", type="primary"):
+            files = services._materialize_uploads(state.get("prep_qa_uploads"))
+            st.session_state["result:prep_answers"] = services._run_synthesis_agents(
+                files, _text("prep_path"), state["prep_max_samples"], _flag("prep_qa_dry_run"),
+                _text("stage_root", STAGE_OUTPUT_DEFAULT),
+                _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+                _text("gen_base_url"), _text("gen_model"), False,
+                *_settings_values("agents", "ag"), *_settings_values("generation", "gen"))
+    _render_stage_result("prep_questions")
+    _render_stage_result("prep_answers")
 
-    bench_outputs = [bench_table, bench_status, bench_leader, bench_comparison, bench_downloads]
-    bench_refresh.click(_load_benchmarks, inputs=benchmark_controls,
-                        outputs=bench_outputs)
-    demo.load(_load_benchmarks, inputs=benchmark_controls,
-              outputs=bench_outputs)
+    # --- Découverte de thèmes (optionnelle) ---
+    with st.expander("Découverte de thèmes (optionnelle)"):
+        st.caption("Regroupe les questions par thème émergent avant la gouvernance. "
+                   "Hors dry-run, appels modèle possibles.")
+        st.text_input("Chemin des overrides manuels", key="prep_overrides")
+        st.number_input("Appels thèmes maximum", key="prep_topic_max_calls",
+                        value=state["prep_topic_max_calls"], min_value=0, step=1)
+        _settings_panel("synthesis", "synth", "Paramètres de synthèse avancés")
+        if st.button("Découvrir les thèmes", key="btn::prep-topics"):
+            files = services._materialize_uploads(state.get("prep_qa_uploads"))
+            st.session_state["result:prep_topics"] = services._run_synthesis(
+                files, _text("prep_folder"), _text("prep_overrides"),
+                state["prep_max_samples"], _flag("prep_qa_dry_run"),
+                _text("stage_root", STAGE_OUTPUT_DEFAULT),
+                _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+                _text("gen_base_url"), _text("gen_model"), "automatic", True,
+                state["prep_topic_max_calls"],
+                *_settings_values("synthesis", "synth"),
+                *_settings_values("generation", "gen"))
+            st.session_state["result:prep_topic_rows"] = services._topic_group_rows(
+                _text("stage_root", STAGE_OUTPUT_DEFAULT), "automatic")
+        _render_stage_result("prep_topics")
+        topic_rows = st.session_state.get("result:prep_topic_rows")
+        if topic_rows:
+            st.dataframe(_table(topic_rows, ["Thème", "Documents", "Fichiers"]))
 
-    stage_output.change(
-        lambda root: (str(_stage_output_path(root) / "ocr"), str(_stage_output_path(root) / "cleaning"),
-                      str(_stage_output_path(root) / "synthesis" / "chunking" / "chunks.jsonl"),
-                      str(_stage_output_path(root) / "synthesis" / "qa.jsonl"),
-                      str(_stage_output_path(root) / "governance" / "pass.jsonl"),
-                      str(_stage_output_path(root) / "review" / "accepted.jsonl"),
-                      str(_stage_output_path(root) / "synthesis" / "metadata" / "documents.jsonl"),
-                      str(_stage_output_path(root) / "review" / "audit.jsonl"),
-                      str(_stage_output_path(root) / "synthesis" / "chunking" / "chunks.jsonl"),
-                      str(_stage_output_path(root) / "synthesis" / "qa.jsonl")),
-        inputs=[stage_output], outputs=[clean_folder, meta_folder, synth_folder, gov_path, rev_path, corpus_path,
-                                        meta_quality_path, review_quality_path, chunk_eval_path, qa_quality_path])
+    # --- Stage 7 : découpage structure+sémantique (export Qdrant) ---
+    st.subheader("Découpage structure+sémantique (stage 7)")
+    st.caption("Chunking de TXT/MD nettoyés → `chunking/` : en-têtes de contexte, provenance "
+               "exacte, juge et export Qdrant. Les boundaryes sémantiques peuvent charger "
+               "l'embedder local ; la contextualisation appelle le fournisseur de texte.")
+    st.file_uploader("Fichiers TXT/MD nettoyés", type=["txt", "md"], key="chunk7_uploads",
+                     accept_multiple_files=True)
+    st.text_input("…ou dossier", key="chunk7_folder")
+    st.checkbox("Boundaryes sémantiques (embedder local)", key="chunk7_semantic")
+    st.checkbox("Contextualiser les chunks (fournisseur de texte)", key="chunk7_contextualize")
+    if st.button("Lancer le découpage", key="btn::prep-chunk7", type="primary"):
+        files = services._materialize_uploads(state.get("chunk7_uploads"))
+        st.session_state["result:prep_chunk7"] = services._run_chunk(
+            files, _text("chunk7_folder"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("gen_model"),
+            _flag("chunk7_semantic"), _flag("chunk7_contextualize"))
+    _render_stage_result("prep_chunk7")
+
+
+# ---------------------------------------------------------------------------
+# Contrôler (gouvernance + review)
+# ---------------------------------------------------------------------------
+
+def _page_governance_review() -> None:
+    st.title("Contrôler")
+    st.caption("Gouvernance → `governance/` (pass / manuel / intercept / doublons) puis review "
+               "→ `review/` (accepté / rejeté / manuel). La review consomme les JSONL passés "
+               "par la gouvernance ; les décisions et catégories sont expliquées dans les "
+               "résumés JSON des artefacts.")
+
+    state = st.session_state
+
+    st.subheader("Gouvernance")
+    st.file_uploader("JSONL à gouverner (sinon le chemin des entrées suggérées)", type=["jsonl"],
+                     key="gov_uploads")
+    st.caption("JSONL par défaut : sortie des questions-réponses. " + _SUGGESTED_HINT)
+    _settings_panel("governance", "gov", "Règles de gouvernance avancées")
+    if st.button("Lancer la gouvernance", key="btn::gov-run", type="primary"):
+        files = services._materialize_uploads(state.get("gov_uploads"))
+        st.session_state["result:gov"] = services._run_governance(
+            files, _text("gov_path"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            *_settings_values("governance", "gov"))
+    _render_stage_result("gov")
+
+    st.subheader("Review")
+    st.caption("Review déterministe hors appel modèle ; cochez la review LLM pour enrichir "
+               "les décisions (appels fournisseur).")
+    _generation_panel()
+    st.file_uploader("JSONL à reviewer (sinon le chemin des entrées suggérées)", type=["jsonl"],
+                     key="rev_uploads")
+    st.caption("JSONL par défaut : sortie de la gouvernance. " + _SUGGESTED_HINT)
+    state.setdefault("rev_llm", False)
+    st.checkbox("Review LLM (appels fournisseur)", key="rev_llm")
+    _settings_panel("review", "rev", "Règles de review avancées")
+    if st.button("Lancer la review", key="btn::rev-run", type="primary"):
+        files = services._materialize_uploads(state.get("rev_uploads"))
+        st.session_state["result:review"] = services._run_review(
+            files, _text("rev_path"), _flag("rev_llm"),
+            _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("gen_model"),
+            *_settings_values("review", "rev"), *_settings_values("governance", "gov"),
+            *_settings_values("generation", "gen"))
+    _render_stage_result("review")
+
+
+# ---------------------------------------------------------------------------
+# Exporter
+# ---------------------------------------------------------------------------
+
+def _page_export() -> None:
+    st.title("Exporter")
+    st.caption("Corpus final → `corpus/`. Consomme le JSONL accepté par la review "
+               "(défaut : `review/accepted.jsonl`) et écrit le corpus avec provenance.")
+
+    state = st.session_state
+    st.file_uploader("JSONL à exporter (sinon le chemin des entrées suggérées)", type=["jsonl"],
+                     key="corpus_uploads")
+    st.caption("JSONL par défaut : accepted.jsonl de la review. " + _SUGGESTED_HINT)
+    if st.button("Exporter le corpus", key="btn::corpus-run", type="primary"):
+        files = services._materialize_uploads(state.get("corpus_uploads"))
+        st.session_state["result:corpus"] = services._run_corpus(
+            files, _text("corpus_path"), _text("stage_root", STAGE_OUTPUT_DEFAULT))
+    _render_stage_result("corpus")
+
+
+# ---------------------------------------------------------------------------
+# Qualité & paramètres avancés
+# ---------------------------------------------------------------------------
+
+def _page_quality() -> None:
+    st.title("Qualité & paramètres avancés")
+    st.caption("Évaluations, réparation optionnelle et comparaison de benchmarks. Tous les "
+               "réglages techniques sont derrière des expanders.")
+
+    state = st.session_state
+    state.setdefault("chunk_judge_mode", _DEFAULTS.chunk_judge_mode)
+    state.setdefault("chunk_judge_budget", 100)
+    state.setdefault("chunk_repair_enabled", _DEFAULTS.chunk_repair_enabled)
+    state.setdefault("chunk_repair_budget", _DEFAULTS.chunk_repair_max_calls)
+    state.setdefault("meta_judge_budget", 100)
+    state.setdefault("qa_judge_budget", 100)
+    state.setdefault("review_judge_budget", 100)
+
+    _generation_panel()
+
+    st.subheader("Qualité des chunks")
+    st.caption("Chunks à évaluer : " + _SUGGESTED_HINT)
+    st.selectbox("Mode du juge", options=["heuristic", "llm"], key="chunk_judge_mode")
+    st.caption("`heuristic` : juge hors appel modèle ; `llm` : juge modèle (appels fournisseur).")
+    st.number_input("Budget d'appels", key="chunk_judge_budget",
+                    value=state["chunk_judge_budget"], min_value=0, step=1)
+    st.checkbox("Réparation optionnelle", key="chunk_repair_enabled")
+    st.number_input("Budget de réparation", key="chunk_repair_budget",
+                    value=state["chunk_repair_budget"], min_value=0, step=1)
+    if st.button("Évaluer la qualité des chunks", key="btn::eval-chunks", type="primary"):
+        st.session_state["result:eval_chunks"] = services._run_llm_quality_evaluation(
+            "chunks", _text("chunk_eval_path"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("gen_model"),
+            state["chunk_judge_budget"], _flag("chunk_repair_enabled"),
+            state["chunk_repair_budget"],
+            st.session_state.get("mc::metadata_chunk_chars", _setting_default(
+                _DEFAULTS, "metadata_chunk_chars", "int")),
+            st.session_state.get("mc::metadata_chunk_tokens", _setting_default(
+                _DEFAULTS, "metadata_chunk_tokens", "int")),
+            state["chunk_judge_mode"])
+    _render_stage_result("eval_chunks")
+
+    st.subheader("Qualité des métadonnées")
+    st.caption("JSONL de métadonnées : " + _SUGGESTED_HINT)
+    st.number_input("Budget d'appels", key="meta_judge_budget",
+                    value=state["meta_judge_budget"], min_value=0, step=1)
+    if st.button("Évaluer la qualité des métadonnées", key="btn::eval-metadata"):
+        result, status, _artifacts = services._run_llm_quality_evaluation(
+            "metadata", _text("meta_quality_path"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("gen_model"), state["meta_judge_budget"])
+        st.session_state["result:eval_metadata"] = (result, status, _artifacts)
+    _render_stage_result("eval_metadata")
+
+    st.subheader("Qualité des questions-réponses")
+    st.caption("JSONL QA : " + _SUGGESTED_HINT)
+    st.number_input("Budget d'appels", key="qa_judge_budget",
+                    value=state["qa_judge_budget"], min_value=0, step=1)
+    if st.button("Évaluer la qualité des questions-réponses", key="btn::eval-qa"):
+        result, status, _artifacts = services._run_llm_quality_evaluation(
+            "qa", _text("qa_quality_path"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("gen_model"), state["qa_judge_budget"])
+        st.session_state["result:eval_qa"] = (result, status, _artifacts)
+    _render_stage_result("eval_qa")
+
+    st.subheader("Qualité de la review")
+    st.caption("Audit de review : " + _SUGGESTED_HINT)
+    st.number_input("Budget d'appels", key="review_judge_budget",
+                    value=state["review_judge_budget"], min_value=0, step=1)
+    if st.button("Évaluer la qualité de la review", key="btn::eval-review"):
+        result, status, _artifacts = services._run_llm_quality_evaluation(
+            "review", _text("review_quality_path"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("gen_model"), state["review_judge_budget"])
+        st.session_state["result:eval_review"] = (result, status, _artifacts)
+    _render_stage_result("eval_review")
+
+    st.subheader("Évaluation annotée des métadonnées")
+    st.caption("Compare le registre découvert à une référence annotée (JSONL). Les seuils "
+               "vivent dans le panneau ci-dessous, pas dans les panneaux de préparation.")
+    st.file_uploader("Référence annotée (JSONL)", type=["jsonl"], key="meta_reference")
+    _settings_panel("evaluation", "ev", "Seuils de l'évaluation annotée")
+    if st.button("Lancer l'évaluation annotée", key="btn::eval-annotated"):
+        reference = services._materialize_uploads(state.get("meta_reference"))
+        reference_path = reference[0] if reference else ""
+        st.session_state["result:eval_annotated"] = (
+            services._run_metadata_evaluation(
+                reference_path, str(Path(_text("stage_root", STAGE_OUTPUT_DEFAULT)) / "synthesis"),
+                *_settings_values("evaluation", "ev")))
+    _render_stage_result("eval_annotated")
+
+    st.subheader("Benchmarks")
+    _benchmarks_panel("quality")
+
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+PAGES = {
+    "Vue d'ensemble": _page_overview,
+    "Importer / OCR": _page_ocr,
+    "Nettoyer": _page_cleaning,
+    "Préparer les contenus": _page_prepare,
+    "Contrôler": _page_governance_review,
+    "Exporter": _page_export,
+    "Qualité & paramètres avancés": _page_quality,
+}
+
+SIDEBAR_PATH_INPUTS = [
+    ("clean_folder", "Dossier à nettoyer (sortie OCR)"),
+    ("prep_folder", "Dossier à préparer (sortie nettoyage)"),
+    ("prep_path", "Chunks fournis aux agents"),
+    ("gov_path", "JSONL à gouverner (sortie QA)"),
+    ("rev_path", "JSONL à reviewer (sortie gouvernance)"),
+    ("corpus_path", "JSONL accepté à exporter (sortie review)"),
+    ("chunk_eval_path", "Chunks à évaluer"),
+    ("meta_quality_path", "Métadonnées à évaluer"),
+    ("qa_quality_path", "Questions-réponses à évaluer"),
+    ("review_quality_path", "Audit de review à évaluer"),
+]
+
+
+def main() -> None:
+    st.set_page_config(page_title="Pipeline de corpus", layout="wide")
+    _sync_session()
+    with st.sidebar:
+        st.title("Pipeline de corpus")
+        st.radio("Étapes", NAV_PAGES, key="nav")
+        st.text_input("Racine de sortie", key="stage_root")
+        st.caption("Chaque étape écrit dans un sous-dossier nommé. Les sorties existantes "
+                   "ne sont pas déplacées.")
+        with st.expander("Entrées suggérées"):
+            st.caption("Pré-remplies depuis la racine de sortie ; ces valeurs ne servent "
+                       "qu'aux runs de la session courante.")
+            for key, label in SIDEBAR_PATH_INPUTS:
+                st.text_input(label, key=key)
+    PAGES[st.session_state["nav"]]()
 
 
 if __name__ == "__main__":
-    demo.queue().launch()
+    main()

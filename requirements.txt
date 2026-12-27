@@ -3,7 +3,7 @@ ftfy>=6.2,<7
 requests>=2.32,<3
 python-docx>=1.1,<2
 python-dotenv>=1.0,<2
-gradio>=6,<7
+streamlit>=1.44,<2
 pytest>=8,<9
 pillow>=10,<14
 # Optional metadata semantic chunker; never installed or downloaded at runtime:
