@@ -107,6 +107,9 @@ class TrainingSettings:
     chunk_concurrency: int = field(default_factory=lambda: int(os.getenv("CHUNK_CONCURRENCY", "2")))
     chunk_judge_batch_size: int = field(default_factory=lambda: int(os.getenv("CHUNK_JUDGE_BATCH_SIZE", "5")))
     chunk_judge_sample_size: int = field(default_factory=lambda: int(os.getenv("CHUNK_JUDGE_SAMPLE_SIZE", "30")))
+    # Sentence segmentation: wtpsplit SaT (optional dependency); empty = deterministic only.
+    sentence_segmenter_model: str = field(default_factory=lambda: os.getenv(
+        "SENTENCE_SEGMENTER_MODEL", "segment-any-text/sat-3l-sm"))
     # Local embedder (semantic boundaries + metadata stage): optional sentence-transformers dep.
     local_embedding_model: str = field(default_factory=lambda: os.getenv(
         "LOCAL_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B"))

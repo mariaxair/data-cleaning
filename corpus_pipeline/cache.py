@@ -1,4 +1,4 @@
-"""SQLite OCR cache and deterministic completion manifest."""
+"""SQLite OCR cache, generic text cache, and deterministic completion manifest."""
 
 import sqlite3
 import threading
@@ -29,6 +29,11 @@ class PipelineCache:
                     "CREATE TABLE IF NOT EXISTS processed_files "
                     "(source_key TEXT PRIMARY KEY, source_hash TEXT NOT NULL, config_hash TEXT NOT NULL, "
                     "output_path TEXT NOT NULL, report_path TEXT NOT NULL, status TEXT NOT NULL)"
+                )
+                # Generic content-hash cache for paid text passes (chunk contextualization).
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS text_cache "
+                    "(cache_key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 )
 
     def _connect(self) -> sqlite3.Connection:
@@ -62,6 +67,21 @@ class PipelineCache:
                 (source_key, source_hash, config_hash),
             ).fetchone()
         return bool(row and row[2] == "complete" and Path(row[0]).exists() and Path(row[1]).exists())
+
+    def get_text(self, cache_key: str) -> str | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT value FROM text_cache WHERE cache_key=?", (cache_key,)
+            ).fetchone()
+        return row[0] if row else None
+
+    def put_text(self, cache_key: str, value: dict) -> None:
+        import json
+        with self._connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO text_cache(cache_key, value) VALUES(?, ?)",
+                (cache_key, json.dumps(value, ensure_ascii=False)),
+            )
 
     def mark_processed(
         self, source_key: str, source_hash: str, config_hash: str,

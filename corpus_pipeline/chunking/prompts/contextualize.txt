@@ -1,0 +1,29 @@
+Contextualize this document chunk so it is self-contained for retrieval.
+
+You are given a chunk extracted from a longer document, plus its deterministic
+context header (document title, section path, pages, language, date) and one
+one-line summary of the preceding chunk.
+
+Rewrite the chunk so that a reader with ZERO surrounding context understands it:
+- Resolve anaphora: replace "cet article", " cette loi", "هذه المادة", "il/elle/ils"
+  with the named document, article, or subject they refer to (use the header,
+  the preceding line, and the chunk itself; do not invent names that appear in
+  none of them).
+- Materialize elided subjects and implied actors.
+- Keep every fact, number, date, and legal reference of the original chunk.
+- Do not translate, summarize away content, or add commentary outside the text.
+- Append one final line starting with "Portée :" (French documents),
+  "Scope:" (English), or "النطاق:" (Arabic) giving a one-line scope note.
+- Write the rewrite in the chunk's own language: $language.
+
+Return JSON only, no fences:
+{"contextual_text": "<the rewritten chunk, scope note included>",
+ "scope_note": "<the one-line scope note without the prefix>"}
+
+Context header: $header
+
+Preceding chunk (one-line summary, continuity reference only — never copy it
+into the rewrite): $preceding
+
+Chunk:
+$text

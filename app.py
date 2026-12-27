@@ -65,6 +65,7 @@ STAGE_SETTINGS = {
         ("chunk_concurrency", "int", "File concurrency"),
         ("chunk_judge_batch_size", "int", "Judge batch size"),
         ("chunk_judge_sample_size", "int", "Judge sample size (0 = every chunk)"),
+        ("sentence_segmenter_model", "text", "Sentence segmenter model (empty = deterministic)"),
         ("local_embedding_model", "text", "Local embedding model"),
         ("local_embedding_style", "text", "Embedding prefix style (auto/e5/qwen3)"),
         ("embedding_dimensions", "int", "Embedding dimensions (MRL target)"),

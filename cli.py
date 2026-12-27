@@ -51,6 +51,15 @@ def main() -> int:
     parser.add_argument("--process-corpus", action="store_true", help="Stage 4: govern QA JSONL")
     parser.add_argument("--review", action="store_true", help="Stage 5: review QA JSONL offline by default")
     parser.add_argument("--llm-review", action="store_true", help="Enable configured model review/repair")
+    parser.add_argument("--chunk", action="store_true", help="Stage 6: chunk cleaned TXT/MD into retrieval chunks")
+    parser.add_argument("--judge-chunks", action="store_true",
+                        help="Score chunks.jsonl standalone quality (raw + contextual, stratified)")
+    parser.add_argument("--export-chunks", action="store_true",
+                        help="Export chunk records to the Qdrant payload contract")
+    parser.add_argument("--contextualize", action=argparse.BooleanOptionalAction, default=None,
+                        help="LLM contextualization pass with --chunk (default: CHUNK_CONTEXTUALIZE)")
+    parser.add_argument("--semantic", action=argparse.BooleanOptionalAction, default=None,
+                        help="Semantic boundaries via the local embedder (default: CHUNK_SEMANTIC)")
     parser.add_argument("--dry-run", action="store_true", help="Plan synthesis/metadata without model calls or embeddings")
     parser.add_argument("--max-samples", type=int, help="Maximum synthesis units scheduled")
     parser.add_argument("--stage-output", type=Path, help="Optional stages' output root")
@@ -63,6 +72,8 @@ def main() -> int:
     parser.add_argument("--compare-benchmarks", action="store_true",
                         help="Compare saved benchmark history and exit")
     args = parser.parse_args()
+    if args.contextualize and not args.chunk:
+        parser.error("--contextualize requires --chunk.")
     if (args.chunk_repair is not None or args.chunk_repair_max_calls is not None) and not args.chunk_evaluate:
         parser.error("Chunk repair settings require --chunk-evaluate.")
     if args.chunk_repair_max_calls is not None and args.chunk_repair_max_calls < 0:
@@ -174,6 +185,9 @@ def main() -> int:
     requested = [name for name, enabled in (
         ("synthesize", args.synthesize or args.discover_topics),
         ("metadata", args.metadata),
+        ("chunk", args.chunk),
+        ("judge-chunks", args.judge_chunks),
+        ("export-chunks", args.export_chunks),
         ("process-corpus", args.process_corpus), ("review", args.review)) if enabled]
     if not requested:
         requested = [name for name, enabled in (
@@ -201,8 +215,10 @@ def main() -> int:
     paths = [Path(path) for path in args.paths]
     folder = args.folder or (INPUT_DIR if not paths else None)
     if folder:
-        extensions = {".jsonl"} if stage in {"process-corpus", "review"} else (
-            {".txt", ".md"} if stage in {"synthesize", "metadata"} else {".pdf", ".txt", ".md", ".docx"})
+        extensions = {".jsonl"} if stage in {"process-corpus", "review", "judge-chunks",
+                                             "export-chunks"} else (
+            {".txt", ".md"} if stage in {"synthesize", "metadata", "chunk"}
+            else {".pdf", ".txt", ".md", ".docx"})
         paths.extend(sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in extensions))
     if args.test_connection:
         result = create_adapter(config).test_connection()
@@ -220,6 +236,36 @@ def main() -> int:
         logger.info(f"metadata processed={result.get('processed', len(result.get('documents', [])))} "
                     f"model_calls={result.get('model_calls', 0)} dry_run={args.dry_run}")
         return 1 if result.get("failed") else 0
+    if stage == "chunk":
+        from corpus_pipeline.chunking.runner import chunk_paths
+        semantic = config.chunk_semantic if args.semantic is None else args.semantic
+        try:
+            result = chunk_paths(paths, config, semantic=semantic,
+                                 contextualize=args.contextualize,
+                                 progress=lambda message: logger.info(message))
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.error(str(exc))
+        logger.info(
+            f"chunking documents={result['documents']} chunks={result['chunks']} "
+            f"tokens={result['tokens']} embedder={result['embedder']}")
+        return 0
+    if stage == "judge-chunks":
+        from corpus_pipeline.chunking.runner import judge_chunk_files
+        try:
+            summary = judge_chunk_files(paths, config,
+                                        progress=lambda message: logger.info(message))
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.error(str(exc))
+        logger.info("judge " + json.dumps(summary, ensure_ascii=False))
+        return 0
+    if stage == "export-chunks":
+        from corpus_pipeline.chunking.runner import export_chunk_files
+        try:
+            result = export_chunk_files(paths, config)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        logger.info("chunk export " + json.dumps(result))
+        return 0
     if stage == "review":
         from corpus_pipeline.artifacts import read_jsonl
         from corpus_pipeline.review.runner import review_corpus
