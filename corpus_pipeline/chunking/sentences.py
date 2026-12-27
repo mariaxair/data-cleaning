@@ -1,17 +1,14 @@
-"""Sentence segmentation for chunking: SaT-aligned spans + deterministic fallback.
+"""Sentence segmentation for chunking: deterministic spans and language detection.
 
-Primary segmenter: wtpsplit SaT (``segment-any-text/sat-3l-sm``), universal
-segmentation over 85 languages including ar/fr/en. SaT output is mapped back
-monotonically onto exact cleaned-source offsets — the source is never
-normalized, only whole adjacent sentences are grouped. When SaT is unavailable,
-fails, or produces text that is not an exact substring of the source, the
-deterministic Arabic-aware splitter takes over and the reason is recorded
-(never silent).
+The deterministic Arabic-aware splitter addresses exact cleaned-source
+offsets (no model, no normalization). Sentence-boundary quality used to be
+refined by wtpsplit SaT; the canonical chunking plan (service.py) owns
+boundaries now and SaT is gone — the splitter remains the integrity fallback's
+source of truth for span tiling and language provenance.
 """
 
 import re
 import unicodedata
-from dataclasses import dataclass
 
 # Sentence-final punctuation, Latin and Arabic (؟ question mark، ؛ semicolon).
 # The split only happens when the next non-space character starts a new
@@ -43,8 +40,6 @@ _EN_STOPWORDS = {
     "to", "in", "on", "for", "with", "as", "by", "that", "this", "these",
     "those", "it", "its", "from", "not", "has", "have", "had", "which", "or",
 }
-
-SAT_MODEL = "segment-any-text/sat-3l-sm"
 
 
 def estimate_tokens(text: str) -> int:
@@ -136,75 +131,6 @@ def split_sentences(text: str) -> list[str]:
     A lam-alef ligature (ﻻ) is a single character and never a split point.
     """
     return [text[start:end] for start, end in _iter_terminator_spans(text)]
-
-
-@dataclass
-class SentenceSegmenter:
-    """Lazy SaT wrapper with monotonic offset alignment and deterministic fallback.
-
-    ``split`` returns ``(spans, method, reason)``: method is ``"sat"`` or
-    ``"deterministic"``; reason is empty on success and explicit otherwise.
-    An empty ``model_name`` forces the deterministic splitter.
-    """
-
-    model_name: str = SAT_MODEL
-    _sat: object = None
-
-    @property
-    def model(self):
-        if self._sat is None:
-            from wtpsplit import SaT
-            # wtpsplit 1.x: SaT.from_pretrained(name); 2.x: SaT(name) directly,
-            # re-prepending its default hub_prefix ("segment-any-text") to the
-            # model name, so a full HF ID must arrive without that prefix.
-            loader = getattr(SaT, "from_pretrained", None)
-            if callable(loader):
-                self._sat = loader(self.model_name)
-            else:
-                name = self.model_name
-                if name.startswith("segment-any-text/"):
-                    name = name[len("segment-any-text/"):]
-                self._sat = SaT(name)
-        return self._sat
-
-    @staticmethod
-    def _sentences(sat, text: str) -> list[str]:
-        """1.x exposes segment(), 2.x exposes split(); both return sentence strings."""
-        segment = getattr(sat, "segment", None)
-        if callable(segment):
-            return segment(text)
-        split = getattr(sat, "split", None)
-        if callable(split):
-            return split(text)
-        raise AttributeError("wtpsplit SaT exposes neither segment() nor split()")
-
-    def split(self, text: str) -> tuple[list[tuple[int, int]], str, str]:
-        if not text.strip():
-            return [], "deterministic", "empty"
-        if not self.model_name.strip():
-            return split_sentence_spans(text), "deterministic", "segmenter disabled"
-        try:
-            sentences = self._sentences(self.model, text)
-        except ImportError as exc:
-            return split_sentence_spans(text), "deterministic", f"wtpsplit unavailable: {exc}"
-        except Exception as exc:  # native failure degrades the document, never kills the run
-            return split_sentence_spans(text), "deterministic", f"sat_failed: {exc}"
-        spans: list[tuple[int, int]] = []
-        cursor = 0
-        for sentence in sentences:
-            stripped = sentence.strip()
-            if not stripped:
-                continue
-            found = text.find(stripped, cursor)
-            if found < 0:
-                # SaT altered the source somewhere: never normalize; degrade
-                # the whole document so every span keeps exact provenance.
-                return split_sentence_spans(text), "deterministic", "sat_alignment_failed"
-            spans.append((found, found + len(stripped)))
-            cursor = found + len(stripped)
-        if not spans:
-            return split_sentence_spans(text), "deterministic", "sat_empty_output"
-        return spans, "sat", ""
 
 
 def latin_language(text: str) -> str:

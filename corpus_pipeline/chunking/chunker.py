@@ -1,37 +1,24 @@
-"""Structure-aware and semantic chunking with deterministic context headers.
+"""Stage-7 document chunking: the canonical plan materialised into Chunks.
 
-Blocks are built from the cleaned text: `--- Page N ---` markers, headings,
-article starts (ARTICLE_PATTERN), and paragraphs. Chunks never split inside a
-page marker or mid-sentence when a sentence boundary exists. Oversized blocks
-are re-fragmented at SaT-aligned sentence spans (deterministic fallback with
-an explicit reason, never silent); a single over-limit sentence is hard-split
-at words and flagged degraded.
-
-Within a structural block, boundaries prefer cosine-similarity valleys between
-neighbouring paragraph blocks under per-language thresholds; without an embedder
-(or with CHUNK_SEMANTIC=false) the split is purely structural. Boundary kinds
-are ``structure | semantic | degraded``. Every chunk keeps exact character
-offsets into the cleaned text, the source sha256, and page provenance, and
-receives a deterministic one-line context header (title, section path, pages,
-language, date) so a retrieval hit is understandable with zero neighbours.
-
-Embeddings drive boundary decisions only; the VDB collection embedding of the
-final text is a downstream concern (see export.py and ChunkingReport.embedder).
+:func:`corpus_pipeline.chunking.service.plan_chunks` owns the boundaries
+(hard structural sections, Chonkie 1.7.0 semantic proposals, integrity
+fallback); this module turns them into retrieval-ready chunks: exact source
+offsets, page provenance, language, a deterministic one-line context header
+(title, section path, pages, language, date), the boundary kind
+(``structure | semantic | degraded``), a degraded flag, and forward merging of
+undersized chunks. Every chunk keeps the source sha256; offsets address the
+cleaned text, never the original PDF.
 """
 
 import hashlib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
+from config import PipelineConfig
 from ..synthesis.passages import PAGE_PATTERN
-from ..synthesis.segmentation import ARTICLE_PATTERN
-from .embedder import cosine
-from .sentences import SentenceSegmenter, detect_language, estimate_tokens, split_sentence_spans
-
-_HEADING = re.compile(r"(?m)^[ \t]*(?:#+[ \t]*|[A-ZÉÈÀÂÎÔÛ][A-ZÉÈÀÂÎÔÛ0-9 ,:;()«»'’\-–—/]{7,}$)")
-_BOUNDARY = re.compile(r"(?im)^[ \t#]*(?:chapitre|chapter|section|الفصل|الباب|القسم|loi|law|قانون)\b[^\n]*")
-_SHORT_LINE_COLON = re.compile(r"^[^\n]{0,110}[:—-]$")
+from .sentences import detect_language, estimate_tokens
+from .service import plan_chunks, structural_sections
 
 _DATE_PATTERNS = (
     re.compile(r"\b(\d{4}-\d{2}-\d{2})\b"),
@@ -41,20 +28,6 @@ _DATE_PATTERNS = (
     re.compile(r"\b(\d{1,2}\s+(?:جانفي|جانويه|فيفري|مارس|أفريل|ماي|يونيو|جويلية|"
                r"أوت|غشت|سبتمبر|أكتوبر|نوفمبر|ديسمبر)\s+\d{4})\b"),
 )
-
-
-@dataclass
-class Block:
-    text: str
-    start: int
-    end: int
-    kind: str  # marker | heading | article | paragraph
-    pages: list[int] = field(default_factory=list)
-    section: str = ""
-    tokens: int = 0
-    segmentation: str = ""  # sat | deterministic (set when re-fragmented)
-    segmentation_reason: str = ""
-    degraded: bool = False  # deterministic spans or word-level hard split
 
 
 @dataclass
@@ -77,7 +50,7 @@ class Chunk:
     boundary: str  # structure | semantic | degraded
     source_sha256: str = ""
     degraded: bool = False
-    segmentation: str = ""  # document-level: sat | deterministic | unused
+    segmentation: str = ""  # document-level: chonkie | integrity | unused
     contextual_text: str = ""
     scope_note: str = ""
 
@@ -109,7 +82,7 @@ class Chunk:
 
 @dataclass
 class ChunkingReport:
-    """Per-document diagnostics: segmentation method, semantic status, boundary mix."""
+    """Per-document diagnostics: selected chunker, semantic status, boundary mix."""
 
     document_id: str
     source_file: str
@@ -118,12 +91,12 @@ class ChunkingReport:
     tokens: int
     languages: list[str]
     title: str
-    segmentation: str  # sat | deterministic | unused
+    segmentation: str  # chonkie | integrity | unused
     segmentation_reason: str
     semantic: bool
     semantic_reason: str
-    valley_thresholds: dict
-    embedder: dict | None  # EmbeddingModel.describe() when semantic ran
+    chunker: str  # selected name: chonkie_semantic_1.7.0 | paragraph_recursive | legal_structure
+    embedder: dict | None  # local embedder policy when the semantic path ran
     boundaries: dict  # kind -> chunk count
     degraded_chunks: int
 
@@ -134,7 +107,7 @@ class ChunkingReport:
             "languages": self.languages, "title": self.title,
             "segmentation": self.segmentation, "segmentation_reason": self.segmentation_reason,
             "semantic": self.semantic, "semantic_reason": self.semantic_reason,
-            "valley_thresholds": self.valley_thresholds, "embedder": self.embedder,
+            "chunker": self.chunker, "embedder": self.embedder,
             "boundaries": self.boundaries, "degraded_chunks": self.degraded_chunks,
         }
 
@@ -174,163 +147,6 @@ def source_sha256_for(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _classify_line(stripped: str) -> str:
-    if PAGE_PATTERN.match(stripped):
-        return "marker"
-    if ARTICLE_PATTERN.match(stripped):
-        return "article"
-    if stripped.startswith("#") or _HEADING.match(stripped) or _BOUNDARY.match(stripped) \
-            or _SHORT_LINE_COLON.match(stripped):
-        return "heading"
-    return "paragraph"
-
-
-def build_blocks(text: str, max_tokens: int, segmenter: SentenceSegmenter | None = None) -> list[Block]:
-    """Line-based block scan: page markers, headings, articles, paragraphs.
-
-    Blank lines separate paragraphs; a page marker line is its own block and is
-    never merged with prose. Blocks larger than max_tokens are pre-split at
-    sentence boundaries so no single block can force an oversized chunk.
-    """
-    markers = list(PAGE_PATTERN.finditer(text))
-
-    def pages_at(start: int, end: int) -> list[int]:
-        preceding = [m for m in markers if m.start() <= start]
-        pages = [int(preceding[-1]["page"])] if preceding else []
-        pages += [int(m["page"]) for m in markers if start < m.start() < end]
-        return sorted(set(pages))
-
-    blocks: list[Block] = []
-    paragraph_lines: list[tuple[int, int]] = []
-    current_heading = ""
-    current_article = ""
-
-    def flush_paragraph() -> None:
-        nonlocal paragraph_lines
-        if not paragraph_lines:
-            return
-        start = paragraph_lines[0][0]
-        while start < paragraph_lines[-1][1] and text[start].isspace():
-            start += 1
-        end = paragraph_lines[-1][1]
-        while end > start and text[end - 1].isspace():
-            end -= 1
-        body = text[start:end]
-        if body.strip():
-            kind = _classify_line(body.splitlines()[0].strip())
-            section = current_article or current_heading
-            blocks.append(Block(body, start, end, kind, pages_at(start, end), section))
-        paragraph_lines = []
-
-    # Manual line scanner so every block carries exact source offsets.
-    position = 0
-    length = len(text)
-    while position < length:
-        newline = text.find("\n", position)
-        line_end = length if newline < 0 else newline
-        line = text[position:line_end]
-        stripped = line.strip()
-        if not stripped:
-            flush_paragraph()
-        elif PAGE_PATTERN.match(stripped):
-            flush_paragraph()
-            page = int(PAGE_PATTERN.match(stripped)["page"])
-            section = current_article or current_heading
-            blocks.append(Block(stripped, position, line_end, "marker", [page], section))
-        else:
-            kind = _classify_line(stripped)
-            if kind == "heading":
-                flush_paragraph()
-                current_heading = stripped[:160]
-                current_article = ""
-                blocks.append(Block(stripped, position, line_end, kind,
-                                    pages_at(position, line_end), current_heading))
-            elif kind == "article":
-                flush_paragraph()
-                current_article = stripped[:120]
-                blocks.append(Block(stripped, position, line_end, kind,
-                                    pages_at(position, line_end), current_article))
-            else:
-                paragraph_lines.append((position, line_end))
-        position = line_end + 1
-    flush_paragraph()
-
-    # Pre-split oversized blocks at sentence boundaries.
-    result: list[Block] = []
-    for block in blocks:
-        block.tokens = estimate_tokens(block.text)
-        if block.kind != "marker" and block.tokens > max_tokens:
-            result.extend(_refragment(block, max_tokens, segmenter))
-        else:
-            result.append(block)
-    return result
-
-
-def _make_fragment(block: Block, body: str, start: int, end: int, *,
-                   degraded: bool | None = None) -> Block:
-    fragment = Block(body[start:end].strip(), block.start + start, block.start + end,
-                     block.kind, list(block.pages), block.section)
-    fragment.tokens = estimate_tokens(fragment.text)
-    fragment.segmentation = block.segmentation
-    fragment.segmentation_reason = block.segmentation_reason
-    fragment.degraded = block.degraded if degraded is None else degraded
-    return fragment
-
-
-def _word_fragments(block: Block, body: str, max_tokens: int) -> list[Block]:
-    """Last resort for an oversized block with no sentence boundaries: cut at words.
-
-    Every fragment is degraded: a single over-limit sentence was hard-split.
-    """
-    if estimate_tokens(body) <= max_tokens:
-        return [block]
-    fragments: list[Block] = []
-    frag_start = 0
-    frag_end = 0
-    frag_tokens = 0
-    for match in re.finditer(r"\S+|\s+", body):
-        word = match.group()
-        size = estimate_tokens(word)
-        if frag_tokens + size > max_tokens and frag_end > frag_start:
-            fragments.append(_make_fragment(block, body, frag_start, frag_end, degraded=True))
-            frag_start = match.start()
-            frag_tokens = 0
-        frag_end = match.end()
-        frag_tokens += size
-    if frag_end > frag_start:
-        fragments.append(_make_fragment(block, body, frag_start, frag_end, degraded=True))
-    return fragments or [block]
-
-
-def _refragment(block: Block, max_tokens: int,
-                segmenter: SentenceSegmenter | None) -> list[Block]:
-    """Sentence-span regrouping of one oversized block, SaT-aligned when available."""
-    body = block.text
-    if segmenter is not None:
-        spans, method, reason = segmenter.split(body)
-    else:
-        spans, method, reason = split_sentence_spans(body), "deterministic", "segmenter disabled"
-    block.segmentation = method
-    block.segmentation_reason = reason
-    if method != "sat":
-        block.degraded = True
-    if len(spans) < 2:
-        return _word_fragments(block, body, max_tokens)
-    fragments: list[Block] = []
-    frag_start, frag_end = spans[0]
-    frag_tokens = estimate_tokens(body[frag_start:frag_end])
-    for start, end in spans[1:]:
-        size = estimate_tokens(body[start:end])
-        if frag_tokens + size > max_tokens:
-            fragments.append(_make_fragment(block, body, frag_start, frag_end))
-            frag_start, frag_end, frag_tokens = start, end, size
-        else:
-            frag_end = end
-            frag_tokens += size
-    fragments.append(_make_fragment(block, body, frag_start, frag_end))
-    return [item for item in fragments if item.text.strip()]
-
-
 def build_header(title: str, section_path: str, page_start: int | None, page_end: int | None,
                  language: str, date: str) -> str:
     """One deterministic line; empty fields are omitted, order is fixed."""
@@ -348,158 +164,75 @@ def build_header(title: str, section_path: str, page_start: int | None, page_end
     return " | ".join(parts)
 
 
-def _valley_breaks(blocks: list[Block], embedder, thresholds: dict) -> set[int]:
-    """Indices i where blocks[i-1] and blocks[i] are semantically dissimilar.
-
-    Only paragraph blocks are embedded: article labels and headings are short
-    structural text whose similarity to any prose is noise. One encode call
-    per document; markers and headings inherit their neighbours' decision.
-    Valley thresholds are per language (ar/fr/en overrides beat the default).
-    """
-    embeddable = [index for index, block in enumerate(blocks)
-                  if block.kind == "paragraph" and block.text.strip()]
-    if len(embeddable) < 2:
-        return set()
-    vectors = embedder.encode([blocks[index].text for index in embeddable])
-    default = float(thresholds.get("default", 0.55))
-    breaks: set[int] = set()
-    for position in range(1, len(embeddable)):
-        previous, current = embeddable[position - 1], embeddable[position]
-        pair_language = detect_language(blocks[previous].text + " " + blocks[current].text)
-        threshold = float(thresholds.get(pair_language, default))
-        if cosine(vectors[position - 1], vectors[position]) < threshold:
-            breaks.add(current)
-    return breaks
-
-
-def _greedy_group(blocks: list[Block], valleys: set[int], min_tokens: int, max_tokens: int,
-                  semantic: bool) -> list[tuple[int, int, str]]:
-    """Return (start_index, end_index, boundary_kind) spans over blocks.
-
-    A span closes when it reaches min tokens at a hard boundary (article,
-    heading, or page marker), or at a semantic valley once min tokens are met.
-    An oversized span force-closes at the last eligible boundary, else at the
-    overflow point. Never splits inside a marker block.
-    """
-    spans: list[tuple[int, int, str]] = []
-    start = 0
-    tokens = 0
-    last_eligible: int | None = None
-    index = 0
-    count = len(blocks)
-    while index < count:
-        block = blocks[index]
-        size = block.tokens
-        # Page marker: a natural close point once the span has enough content.
-        if block.kind == "marker" and tokens >= min_tokens and index > start:
-            spans.append((start, index, "structure"))
-            start, tokens, last_eligible = index, 0, None
-            index += 1
-            continue
-        if tokens and tokens + size > max_tokens:
-            close = last_eligible or index
-            kind = "semantic" if (semantic and close in valleys) else (
-                "structure" if blocks[close].kind in {"marker", "heading", "article"} else "forced")
-            spans.append((start, close, kind))
-            start = close
-            tokens = sum(b.tokens for b in blocks[close:index])
-            last_eligible = None
-            index += 1
-            continue
-        tokens += size
-        if tokens >= min_tokens and index + 1 < count:
-            nxt = blocks[index + 1]
-            hard = nxt.kind in {"marker", "heading", "article"}
-            valley = semantic and (index + 1) in valleys
-            if hard or valley:
-                spans.append((start, index + 1, "structure" if hard else "semantic"))
-                start, tokens, last_eligible = index + 1, 0, None
-                index += 1
-                continue
-            if last_eligible is None:
-                last_eligible = index + 1
-        index += 1
-    if start < count:
-        spans.append((start, count, "whole" if not spans else "structure"))
-    return spans
-
-
-# Internal span kinds map onto the published boundary contract.
-_BOUNDARY_MAP = {"forced": "degraded", "whole": "structure"}
-
-
-def chunk_document_with_report(text: str, source_name: str, *, min_tokens: int = 200,
-                               max_tokens: int = 600, embedder=None, semantic: bool = True,
-                               thresholds: dict | None = None, segmenter: SentenceSegmenter | None = None,
-                               document_id: str = "") -> tuple[list[Chunk], ChunkingReport]:
+def chunk_document_with_report(text: str, source_name: str, *, config: PipelineConfig,
+                               min_tokens: int = 200, max_tokens: int = 600, chunker=None,
+                               semantic: bool = True, document_id: str = "") -> tuple[list[Chunk], ChunkingReport]:
     """Chunk one cleaned document; return (chunks, per-document diagnostics)."""
     if min_tokens < 1 or max_tokens < min_tokens:
         raise ValueError("Chunk token bounds must satisfy 1 <= min <= max.")
-    thresholds = dict(thresholds or {"default": 0.55})
     title = extract_title(text, source_name)
     date = extract_date(text)
     doc_id = document_id or document_id_for(text)
     sha = source_sha256_for(text)
-    blocks = build_blocks(text, max_tokens, segmenter)
-    segmentation_methods = [block.segmentation for block in blocks if block.segmentation]
-    reasons = [block.segmentation_reason for block in blocks if block.segmentation_reason]
-    segmentation_reason = reasons[0] if reasons else ""
-    if segmentation_methods:
-        segmentation = segmentation_methods[0]
-        if any(method != segmentation for method in segmentation_methods):
-            segmentation = "mixed"
-    else:
-        segmentation = "unused"  # No oversized block ever needed sentence segmentation.
+    spans, info = plan_chunks(text, config, chunker=chunker, semantic=semantic,
+                              chunk_size=max_tokens, max_chars=4 * max_tokens)
+    sections = structural_sections(text)
+    markers = list(PAGE_PATTERN.finditer(text))
 
-    semantic_on = bool(semantic and embedder is not None and text.strip())
-    semantic_reason = ""
-    valleys: set[int] = set()
-    if not semantic:
+    def pages_at(start: int, end: int) -> list[int]:
+        preceding = [m for m in markers if m.start() <= start]
+        pages = [int(preceding[-1]["page"])] if preceding else []
+        pages += [int(m["page"]) for m in markers if start < m.start() < end]
+        return sorted(set(pages))
+
+    def section_context(start: int) -> str:
+        """The section label at ``start``, else the last boundary label before it."""
+        label = ""
+        for section in sections:
+            if section.start <= start < section.end:
+                return section.label or label
+            if section.end <= start and section.label:
+                label = section.label
+        return label
+
+    def ends_at_section_end(end: int) -> bool:
+        return end == len(text) or any(section.end == end for section in sections)
+
+    segmentation = ("unused" if not text.strip() else
+                    "chonkie" if info["chunker"].startswith("chonkie_") else "integrity")
+    semantic_on = bool(semantic and text.strip())
+    if not semantic_on:
         semantic_reason = "disabled"
-    elif embedder is None:
-        semantic_reason = "no_embedder"
+    elif info["fallback_reason"]:
+        semantic_reason = info["fallback_reason"][:200]
     else:
-        try:
-            valleys = _valley_breaks(blocks, embedder, thresholds)
-        except Exception as exc:
-            # Embedding failure degrades to structural chunking, with a reason.
-            valleys = set()
-            semantic_reason = f"embedder_failed: {type(exc).__name__}: {exc}"[:200]
-    spans = _greedy_group(blocks, valleys, min_tokens, max_tokens, semantic_on)
+        semantic_reason = ""
 
     chunks: list[Chunk] = []
-    for start_index, end_index, boundary in spans:
-        span = blocks[start_index:end_index]
-        content = [b for b in span if b.kind != "marker" and b.text.strip()]
-        if not content:
-            continue
-        offset_start = content[0].start
-        offset_end = content[-1].end
-        while offset_start < offset_end and text[offset_start].isspace():
-            offset_start += 1
-        while offset_end > offset_start and text[offset_end - 1].isspace():
-            offset_end -= 1
-        raw = text[offset_start:offset_end]
-        pages = sorted({page for block in span for page in block.pages})
+    for span in spans:
+        raw = text[span.start:span.end]
+        pages = pages_at(span.start, span.end)
         language = detect_language(raw)
-        labels = [b.section for b in span if b.section]
-        section_path = labels[0] if labels else ""
-        kind = _BOUNDARY_MAP.get(boundary, boundary)
-        # Hard-split or deterministically segmented content outranks the close
-        # mechanism: a degraded span is a degraded boundary, whatever closed it.
-        if kind != "degraded" and any(b.degraded for b in span):
-            kind = "degraded"
-        degraded = kind == "degraded" or any(b.degraded for b in span)
-        header = build_header(title, section_path, pages[0] if pages else None,
-                              pages[-1] if pages else None, language, date)
-        tokens = sum(b.tokens for b in content)
+        section_path = section_context(span.start)
+        # A forced or subdivided span is a degraded boundary, whatever closed it;
+        # a Chonkie proposal closing mid-section is a semantic boundary; anything
+        # closing at a hard section end (or the source end) is structural.
+        degraded = span.forced or span.subdivided
+        if degraded:
+            boundary = "degraded"
+        elif span.origin == "chonkie" and not ends_at_section_end(span.end):
+            boundary = "semantic"
+        else:
+            boundary = "structure"
         chunks.append(Chunk(
             document_id=doc_id, source_file=source_name, chunk_index=len(chunks),
-            text=raw, header=header, title=title, section_path=section_path,
-            language=language, date=date, offset_start=offset_start, offset_end=offset_end,
-            pages=pages, page_start=pages[0] if pages else None,
-            page_end=pages[-1] if pages else None, tokens=tokens, boundary=kind,
-            source_sha256=sha, degraded=degraded, segmentation=segmentation,
+            text=raw, header=build_header(title, section_path, pages[0] if pages else None,
+                                          pages[-1] if pages else None, language, date),
+            title=title, section_path=section_path, language=language, date=date,
+            offset_start=span.start, offset_end=span.end, pages=pages,
+            page_start=pages[0] if pages else None, page_end=pages[-1] if pages else None,
+            tokens=estimate_tokens(raw), boundary=boundary, source_sha256=sha,
+            degraded=degraded, segmentation=segmentation,
         ))
 
     # Merge undersized chunks forward into the previous one; the merged span is
@@ -534,15 +267,13 @@ def chunk_document_with_report(text: str, source_name: str, *, min_tokens: int =
     for index, chunk in enumerate(merged):
         chunk.chunk_index = index
 
-    describe = getattr(embedder, "describe", None)
     report = ChunkingReport(
         document_id=doc_id, source_file=source_name, characters=len(text),
         chunks=len(merged), tokens=sum(chunk.tokens for chunk in merged),
         languages=sorted({chunk.language for chunk in merged}), title=title,
-        segmentation=segmentation, segmentation_reason=segmentation_reason,
-        semantic=semantic_on, semantic_reason=semantic_reason,
-        valley_thresholds=thresholds,
-        embedder=describe() if (semantic_on and callable(describe)) else None,
+        segmentation=segmentation, segmentation_reason=info["fallback_reason"] or "",
+        semantic=semantic_on, semantic_reason=semantic_reason, chunker=info["chunker"],
+        embedder=None,  # filled by the runner from the built embedder's policy
         boundaries={}, degraded_chunks=sum(1 for chunk in merged if chunk.degraded),
     )
     for chunk in merged:
@@ -550,12 +281,11 @@ def chunk_document_with_report(text: str, source_name: str, *, min_tokens: int =
     return merged, report
 
 
-def chunk_document(text: str, source_name: str, *, min_tokens: int = 200, max_tokens: int = 600,
-                   embedder=None, semantic: bool = True, thresholds: dict | None = None,
-                   segmenter: SentenceSegmenter | None = None,
+def chunk_document(text: str, source_name: str, *, config: PipelineConfig, min_tokens: int = 200,
+                   max_tokens: int = 600, chunker=None, semantic: bool = True,
                    document_id: str = "") -> list[Chunk]:
     """Chunk one cleaned document. Returns Chunks with offsets, pages, headers."""
     chunks, _ = chunk_document_with_report(
-        text, source_name, min_tokens=min_tokens, max_tokens=max_tokens, embedder=embedder,
-        semantic=semantic, thresholds=thresholds, segmenter=segmenter, document_id=document_id)
+        text, source_name, config=config, min_tokens=min_tokens, max_tokens=max_tokens,
+        chunker=chunker, semantic=semantic, document_id=document_id)
     return chunks

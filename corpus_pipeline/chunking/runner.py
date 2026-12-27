@@ -20,52 +20,58 @@ from ..artifacts import chunk_file_name, read_jsonl, write_json, write_jsonl
 from ..cache import PipelineCache
 from .chunker import Chunk, chunk_document_with_report
 from .export import export_records
-from .sentences import SentenceSegmenter
+from .service import build_semantic_chunker
 
 
-def _embedder_for(config: PipelineConfig, semantic: bool):
-    """Build the local embedder when semantic chunking is on; failures degrade."""
-    if not semantic:
-        return None, "disabled"
-    from .embedder import make_embedder
+def _semantic_chunker(config: PipelineConfig):
+    """Build the shared semantic chunker once per run; return (chunker, note, description).
+
+    The identifier follows the stage-7 embedder setting (LOCAL_EMBEDDING_MODEL),
+    falling back to METADATA_EMBEDDING_MODEL. A build failure degrades the run
+    to the integrity fallback; the fixed note records it without leaking paths.
+    """
+    identifier = config.local_embedding_model.strip() or config.metadata_embedding_model
     try:
-        embedder = make_embedder(config)
+        chunker, resolved, description = build_semantic_chunker(
+            config, chunk_size=config.chunk_max_tokens, identifier=identifier)
     except Exception:
-        return None, "unavailable"
-    return embedder, f"{embedder.model_name} on {embedder.device} ({embedder.device_reason})"
+        return None, "unavailable", None
+    if description:
+        note = f"{description['model']} on {description['device']} ({description['device_reason']})"
+    else:
+        note = f"{resolved} (Chonkie-resolved)"
+    return chunker, note, description
 
 
-def chunk_paths(paths: list[Path], config: PipelineConfig, *, embedder=None,
+def chunk_paths(paths: list[Path], config: PipelineConfig, *, chunker=None,
                 semantic: bool = True, contextualize: bool | None = None,
-                adapter=None, segmenter: SentenceSegmenter | None = None,
-                progress: Callable[[str], None] | None = None) -> dict:
+                adapter=None, progress: Callable[[str], None] | None = None) -> dict:
     """Chunk every cleaned document and write chunks.jsonl + summary."""
     config.validate_training()
     if any(path.suffix.lower() not in {".txt", ".md"} for path in paths):
         raise ValueError("Chunking consumes cleaned TXT/MD; run extraction first.")
-    if embedder is None:
-        embedder, embedder_note = _embedder_for(config, semantic)
+    if not semantic:
+        embedder_note, description = "disabled", None
+    elif chunker is None:
+        chunker, embedder_note, description = _semantic_chunker(config)
     else:
-        embedder_note = f"injected ({getattr(embedder, 'model_name', 'fake')})"
-    if segmenter is None:
-        segmenter = SentenceSegmenter(config.sentence_segmenter_model)
-    thresholds = config.chunk_similarity_thresholds()
+        embedder_note = f"injected ({getattr(chunker, 'model_name', type(chunker).__name__)})"
     records: list[dict] = []
     documents = []
     embedder_policy = None
     for path in paths:
         text = path.read_text(encoding="utf-8-sig")
         chunks, report = chunk_document_with_report(
-            text, str(path), min_tokens=config.chunk_min_tokens,
-            max_tokens=config.chunk_max_tokens, embedder=embedder,
-            semantic=semantic, thresholds=thresholds, segmenter=segmenter)
-        if embedder_policy is None and report.embedder is not None:
-            embedder_policy = report.embedder
+            text, str(path), config=config, min_tokens=config.chunk_min_tokens,
+            max_tokens=config.chunk_max_tokens, chunker=chunker, semantic=semantic)
+        if embedder_policy is None and description is not None:
+            embedder_policy = description
         documents.append({
             "source_file": str(path), "characters": len(text), "chunks": len(chunks),
             "tokens": sum(chunk.tokens for chunk in chunks),
             "languages": sorted({chunk.language for chunk in chunks}),
             "title": chunks[0].title if chunks else "",
+            "chunker": report.chunker,
             "segmentation": report.segmentation,
             "segmentation_reason": report.segmentation_reason,
             "semantic_reason": report.semantic_reason,
@@ -108,7 +114,7 @@ def chunk_paths(paths: list[Path], config: PipelineConfig, *, embedder=None,
         "semantic": semantic,
         "embedder": embedder_note,
         "embedder_policy": embedder_policy,
-        "valley_thresholds": thresholds,
+        "chunker": documents[0]["chunker"] if documents else "",
         "contextualization": pass_summary,
         "min_tokens": config.chunk_min_tokens,
         "max_tokens": config.chunk_max_tokens,

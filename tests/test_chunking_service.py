@@ -81,19 +81,20 @@ def _config(**overrides) -> PipelineConfig:
 
 
 def _tile(text: str, pieces: int) -> list[tuple[int, int]]:
-    """Exact tiling of text into ``pieces`` contiguous slices, cut after newlines."""
+    """Exact tiling of text into at most ``pieces`` contiguous slices, cut after newlines."""
     if not text:
         return []
-    bounds, cursor = [], 0
+    cuts: list[int] = []
+    cursor = 0
     for index in range(1, pieces):
-        target = len(text) * index // pieces
+        target = max(len(text) * index // pieces, cursor + 1)
         newline = text.find("\n", target)
         cut = newline + 1 if 0 <= newline < len(text) else target
-        if cut <= cursor:
-            cut = min(len(text), cursor + 1)
-        bounds.append(cut)
-        cursor = cut
-    bounds.append(len(text))
+        cut = min(max(cut, cursor + 1), len(text))
+        if cut > cursor:
+            cuts.append(cut)
+            cursor = cut
+    bounds = sorted({0, *cuts, len(text)})
     return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
 
 
@@ -120,9 +121,8 @@ class ExactChunker:
         if self.mode == "gap":
             items[0] = FakeItem(text[spans[0][0]:spans[0][1] - 1], spans[0][0], spans[0][1] - 1)
         elif self.mode == "overlap":
-            first, second = spans[0], spans[1]
+            second = spans[1]
             items[1] = FakeItem(text[second[0] - 1:second[1]], second[0] - 1, second[1])
-            assert first[1] > second[0] - 1 or len(spans) < 2
         elif self.mode == "text":
             items[0] = FakeItem(items[0].text + "x", items[0].start_index, items[0].end_index)
         elif self.mode == "tokens":
@@ -173,11 +173,14 @@ def test_structural_sections_tile_the_source_and_label_boundaries():
     for previous, current in zip(sections, sections[1:]):
         assert previous.end == current.start
     kinds = {section.kind for section in sections}
-    assert {"marker", "article", "prose"} <= kinds
+    assert {"marker", "article", "heading"} <= kinds
     marker = next(s for s in sections if s.kind == "marker")
     assert marker.label.startswith("--- Page 1 ---")
     articles = [s for s in sections if s.kind == "article"]
     assert [s.label.splitlines()[0] for s in articles] == ["Article 1", "Article 2", "Article 3"]
+    # Prose before the first boundary is a section of its own.
+    leading = structural_sections("Un avant-propos sans frontière dure.\n\n--- Page 1 ---\nSuite.")
+    assert leading[0].kind == "prose" and leading[0].end == leading[1].start
 
 
 def test_structural_sections_cover_arabic_articles_and_french_headings():
@@ -414,6 +417,9 @@ def test_real_chonkie_local_identifier_uses_the_local_embedder(monkeypatch):
         def get_tokenizer(self):
             return "character"
 
+        def get_sentence_embedding_dimension(self):
+            return self.dimension
+
     monkeypatch.setattr("corpus_pipeline.chunking.embedder.make_embedder",
                         lambda config, model_name=None: Stub())
     monkeypatch.setattr("corpus_pipeline.chunking.embedder.chonkie_embeddings",
@@ -443,9 +449,9 @@ def test_problematic_excerpt_entries_are_never_split_across_chunks():
     assert "".join(text[s.start:s.end] for s in spans) == text
     for entry in ("أ. ت.", "ب. ت.", "ج. ت."):
         for occurrence in re.finditer(re.escape(entry), text):
-            containing = next(s for s in spans if s.start <= occurrence.start < s.end)
+            containing = next(s for s in spans if s.start <= occurrence.start() < s.end)
             # Every note entry sits inside a single chunk, never across two.
-            assert containing.end >= occurrence.end
+            assert containing.end >= occurrence.end()
 
 
 @pytest.mark.skipif(not LOCAL_SOURCE.is_file(), reason="local corpus source not present")
