@@ -52,6 +52,8 @@ class Span:
     ``forced`` marks an integrity cut made without any delimiter (the source
     had no boundary inside the span); ``subdivided`` marks a span produced by
     breaking up an oversized proposal. ``origin`` is chonkie | integrity | legal.
+    ``data`` carries a legal span's payload (level, structural_path, article
+    numbers) through to the metadata row shape.
     """
 
     start: int
@@ -60,6 +62,7 @@ class Span:
     forced: bool = False
     subdivided: bool = False
     origin: str = "integrity"
+    data: dict | None = None
 
 
 def _classify_line(stripped: str) -> str:
@@ -210,18 +213,19 @@ def _stitch(text: str, spans: list[Span]) -> list[Span]:
     for span in spans:
         if not stitched:
             if span.start > 0:
-                span = Span(0, span.end, span.token_count, span.forced, span.subdivided, span.origin)
+                span = Span(0, span.end, span.token_count, span.forced, span.subdivided, span.origin,
+                            span.data)
             stitched.append(span)
             continue
         if span.start > stitched[-1].end:
             previous = stitched[-1]
             stitched[-1] = Span(previous.start, span.start, previous.token_count,
-                                previous.forced, previous.subdivided, previous.origin)
+                                previous.forced, previous.subdivided, previous.origin, previous.data)
         stitched.append(span)
     if stitched and stitched[-1].end < len(text):
         last = stitched[-1]
         stitched[-1] = Span(last.start, len(text), last.token_count,
-                            last.forced, last.subdivided, last.origin)
+                            last.forced, last.subdivided, last.origin, last.data)
     return stitched
 
 
@@ -257,8 +261,9 @@ def _validated_chonkie(text: str, chunker, chunk_size: int, max_chars: int) -> t
                 spans.append(Span(section.start + start, section.start + end, item.token_count,
                                   origin="chonkie"))
             else:
+                base = section.start + start
                 for offset in recursive_spans_detailed(piece, max_chars, chunk_size):
-                    spans.append(Span(section.start + offset.start, section.start + offset.end,
+                    spans.append(Span(base + offset.start, base + offset.end,
                                       None, forced=offset.forced, subdivided=True, origin="chonkie"))
                 subdivided += 1
             cursor = end
@@ -289,8 +294,8 @@ def plan_chunks(text: str, config: PipelineConfig, *, legal_spans: list[dict] | 
     subdivided = 0
     if legal_spans is not None:
         name = "legal_structure"
-        spans = [Span(item["start"], item["end"], item.get("token_count"), origin="legal")
-                 for item in legal_spans]
+        spans = [Span(item["start"], item["end"], item.get("token_count"), origin="legal",
+                      data=item) for item in legal_spans]
     elif semantic and not dry_run:
         try:
             if chunker is None:

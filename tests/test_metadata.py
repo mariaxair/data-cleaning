@@ -74,7 +74,7 @@ def test_fallback_chunks_reconstruct_and_bound_multilingual_text(text):
 
 
 def test_semantic_adapter_validation_legal_exclusion_and_dry_run(monkeypatch):
-    import corpus_pipeline.metadata.chunking as module
+    import corpus_pipeline.chunking.service as service
     text = "Bonjour. العربية؟ fin؛"
     config = PipelineConfig(metadata_semantic_enabled=True)
     calls = []
@@ -91,7 +91,8 @@ def test_semantic_adapter_validation_legal_exclusion_and_dry_run(monkeypatch):
     assert info["chunker"] == "legal_structure" and not calls
     chunks, info = chunk_document(text, config, dry_run=True, chunker=Fake())
     assert not calls and "Dry run" in info["fallback_reason"]
-    monkeypatch.setattr(module, "_semantic", lambda _: (_ for _ in ()).throw(ImportError()))
+    monkeypatch.setattr(service, "build_semantic_chunker",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(ImportError()))
     assert chunk_document(text, config)[1]["degraded"]
     config.metadata_skip_window = 1
     with pytest.raises(ValueError, match="contiguous"):
@@ -106,68 +107,27 @@ def test_invalid_semantic_offsets_fail_closed():
     assert info["degraded"] and chunks[0]["start"] == 0
 
 
-def test_neural_adapter_validates_offsets_and_falls_back():
-    import corpus_pipeline.metadata.chunking as module
+def test_neural_selection_deprecates_to_the_integrity_fallback():
+    """METADATA_CHUNKER=neural is a deprecated alias: it never builds a chunker
+    and never runs an injected one; the integrity fallback takes over, with an
+    explicit reason (the NeuralChunker path is gone, not hidden)."""
     text = "A neural chunk. Another chunk."
-    config = PipelineConfig(metadata_chunker="neural", metadata_neural_min_chars=10)
+    config = PipelineConfig(metadata_chunker="neural")
 
     class Fake:
+        calls = 0
+
         def chunk(self, source):
+            Fake.calls += 1
             split = source.index(" Another")
             return [SimpleNamespace(start_index=0, end_index=split, text=source[:split], token_count=5),
                     SimpleNamespace(start_index=split, end_index=len(source), text=source[split:], token_count=6)]
 
     chunks, info = chunk_document(text, config, chunker=Fake())
-    assert info["chunker"] == "chonkie_neural_1.7.0"
+    assert info["chunker"] == "paragraph_recursive"
+    assert info["degraded"] and "deprecated" in info["fallback_reason"]
+    assert Fake.calls == 0  # the deprecated alias never runs the injected chunker
     assert "".join(chunk["text"] for chunk in chunks) == text
-
-    class Invalid:
-        def chunk(self, source):
-            return [SimpleNamespace(start_index=1, end_index=len(source), text=source[1:], token_count=5)]
-
-    chunks, info = chunk_document(text, config, chunker=Invalid())
-    assert info["degraded"] and "neural" in info["fallback_reason"].lower()
-    assert "".join(chunk["text"] for chunk in chunks) == text
-
-    monkeypatch = pytest.MonkeyPatch()
-    try:
-        monkeypatch.setattr(module, "_neural", lambda _: (_ for _ in ()).throw(
-            ValueError("Using a device_map requires accelerate")))
-        _, failed_info = chunk_document(text, config)
-        assert failed_info["degraded"]
-        assert "accelerate" in failed_info["fallback_reason"]
-    finally:
-        monkeypatch.undo()
-
-
-def test_neural_constructor_uses_requested_defaults(monkeypatch):
-    import sys
-    import corpus_pipeline.metadata.chunking as module
-    seen = {}
-
-    def constructor(**kwargs):
-        seen.update(kwargs)
-        return object()
-
-    monkeypatch.setitem(sys.modules, "chonkie", SimpleNamespace(NeuralChunker=constructor))
-    monkeypatch.setattr(module, "version", lambda _: "1.7.0")
-    config = PipelineConfig(metadata_chunker="neural")
-    module._neural(config)
-    assert seen == {"model": "mirth/chonky_modernbert_base_1", "device_map": "cpu",
-                    "min_characters_per_chunk": 10}
-
-
-def test_neural_constructor_rejects_unregistered_multilingual_model(monkeypatch):
-    import corpus_pipeline.metadata.chunking as module
-    config = PipelineConfig(metadata_neural_model="mirth/chonky_mmbert_small_multilingual_1")
-    monkeypatch.setattr(module, "version", lambda _: "1.7.0")
-    with pytest.raises(ValueError, match="supports only"):
-        module._neural(config)
-    _, info = chunk_document("Some sufficiently long text to split.",
-                             PipelineConfig(metadata_chunker="neural",
-                                            metadata_neural_model="mirth/chonky_mmbert_small_multilingual_1"))
-    assert info["degraded"]
-    assert "unsupported by Chonkie 1.7.0" in info["fallback_reason"]
 
 
 def observation(label="university", value="Example University", **kwargs):
@@ -308,12 +268,14 @@ def test_selected_chunker_can_override_legal_article_boundaries(tmp_path):
     config = metadata_config(tmp_path, metadata_chunker="semantic", metadata_chunk_legal_documents=True)
     discover_metadata([law], config, chunker=fake)
     doc = read_jsonl(config.stage_output_dir / "metadata/documents.jsonl")[0]
-    assert fake.calls == 1
+    # The selected chunker runs once per structural section (preamble + two
+    # articles) and overrides the legal article boundaries.
+    assert fake.calls == 3
     assert doc["processing"]["chunker"] == "chonkie_semantic_1.7.0"
     assert doc["processing"]["legal_chunking_strategy"] == "selected_general_chunker"
-    assert len(doc["chunks"]) == 1
+    assert len(doc["chunks"]) == 3
     assert "".join(chunk["text"] for chunk in doc["chunks"]) == law.read_bytes().decode("utf-8")
-    assert set(doc["chunks"][0]["article_numbers"]) == {"1", "2"}
+    assert {number for chunk in doc["chunks"] for number in chunk["article_numbers"]} == {"1", "2"}
 
 
 class FakeMetadata:
@@ -488,7 +450,7 @@ def test_metadata_multifamily_manual_smoke_annotations(tmp_path, text, label, va
 
 def test_chonkie_pinned_constructor_and_delimiter_policy(monkeypatch):
     import sys
-    import corpus_pipeline.metadata.chunking as module
+    import corpus_pipeline.chunking.service as service
     seen = {}
 
     def constructor(**kwargs):
@@ -496,15 +458,15 @@ def test_chonkie_pinned_constructor_and_delimiter_policy(monkeypatch):
         return object()
 
     monkeypatch.setitem(sys.modules, "chonkie", SimpleNamespace(SemanticChunker=constructor))
-    monkeypatch.setattr(module, "version", lambda _: "1.7.0")
+    monkeypatch.setattr(service, "version", lambda _: "1.7.0")
     config = PipelineConfig(metadata_embedding_model="FAKE_LOCAL_MODEL")
-    module._semantic(config)
+    service.build_semantic_chunker(config, chunk_size=2048)
     assert seen["skip_window"] == 0 and seen["embedding_model"] == "FAKE_LOCAL_MODEL"
     assert {"؟", "؛"} <= set(seen["delim"])
     assert seen["include_delim"] == "prev" and seen["similarity_window"] == 3
-    monkeypatch.setattr(module, "version", lambda _: "different")
+    monkeypatch.setattr(service, "version", lambda _: "different")
     with pytest.raises(ValueError, match="version"):
-        module._semantic(config)
+        service.build_semantic_chunker(config, chunk_size=2048)
 
 
 def test_semantic_embedding_default_is_local_qwen3():
@@ -513,7 +475,7 @@ def test_semantic_embedding_default_is_local_qwen3():
 
 def test_local_embedding_scheme_builds_chonkie_adapter(monkeypatch):
     import sys
-    import corpus_pipeline.metadata.chunking as module
+    import corpus_pipeline.chunking.service as service
     import corpus_pipeline.chunking.embedder as embedder_module
     seen = {}
     def constructor(**kwargs):
@@ -521,10 +483,13 @@ def test_local_embedding_scheme_builds_chonkie_adapter(monkeypatch):
         return object()
 
     sentinel = object()
+    monkeypatch.setattr(embedder_module, "make_embedder",
+                        lambda config, model_name=None: SimpleNamespace(model_name=model_name))
     monkeypatch.setattr(embedder_module, "chonkie_embeddings", lambda model: sentinel)
     monkeypatch.setitem(sys.modules, "chonkie", SimpleNamespace(SemanticChunker=constructor))
-    monkeypatch.setattr(module, "version", lambda _: "1.7.0")
-    module._semantic(PipelineConfig(metadata_embedding_model="local://Qwen/Qwen3-Embedding-8B"))
+    monkeypatch.setattr(service, "version", lambda _: "1.7.0")
+    service.build_semantic_chunker(
+        PipelineConfig(metadata_embedding_model="local://Qwen/Qwen3-Embedding-8B"), chunk_size=2048)
     assert seen["embedding_model"] is sentinel
 
 
@@ -541,7 +506,7 @@ def test_installed_chonkie_semantic_api_without_model_download(monkeypatch, incl
     from chonkie import SemanticChunker
     from chonkie.embeddings import AutoEmbeddings, BaseEmbeddings
     import numpy as np
-    from corpus_pipeline.metadata.chunking import _semantic
+    from corpus_pipeline.chunking.service import build_semantic_chunker
 
     class LocalEmbeddings(BaseEmbeddings):
         def embed(self, text):
@@ -557,7 +522,7 @@ def test_installed_chonkie_semantic_api_without_model_download(monkeypatch, incl
     monkeypatch.setattr(AutoEmbeddings, "get_embeddings", lambda _: LocalEmbeddings())
     config = PipelineConfig(metadata_embedding_model="FAKE_LOCAL_ONLY", metadata_semantic_enabled=True,
                             metadata_include_delim=include_delim, metadata_chunk_tokens=100)
-    chunker = _semantic(config)
+    chunker = build_semantic_chunker(config, chunk_size=config.metadata_chunk_tokens)[0]
     assert isinstance(chunker, SemanticChunker)
     text = "  Bonjour, un paragraphe français.\r\nهذه فقرة باللغة العربية؟ فقرة ثانية؛\n\n" * 8
     chunks, info = chunk_document(text, config, chunker=chunker)
@@ -570,7 +535,7 @@ def test_installed_chonkie_semantic_api_without_model_download(monkeypatch, incl
 def test_chonkie_import_and_execution_failures_preserve_source(monkeypatch, failure):
     import sys
     from importlib.metadata import PackageNotFoundError
-    import corpus_pipeline.metadata.chunking as module
+    import corpus_pipeline.chunking.service as module
     monkeypatch.setattr(module, "version", lambda _: "1.7.0")
 
     def constructor(**kwargs):
@@ -1520,16 +1485,16 @@ def test_semantic_chunker_default_delimiter_keeps_blank_lines_not_each_table_row
 
 
 def test_metadata_batch_reuses_lazy_chunker_and_reports_separate_timings(tmp_path, monkeypatch):
-    import corpus_pipeline.metadata.chunking as chunking
+    import corpus_pipeline.chunking.service as service
     calls = {"init": 0, "chunk": 0}
     class FakeChunker:
         def chunk(self, text):
             calls["chunk"] += 1
             return [SimpleNamespace(start_index=0, end_index=len(text), text=text, token_count=10)]
-    def create(_config):
+    def create(_config, **kwargs):
         calls["init"] += 1
-        return FakeChunker()
-    monkeypatch.setattr(chunking, "_semantic", create)
+        return FakeChunker(), "fake-local", None
+    monkeypatch.setattr(service, "build_semantic_chunker", create)
     sources = []
     for name in ("first.txt", "second.txt", "third.txt"):
         path = tmp_path / name
@@ -1549,8 +1514,9 @@ def test_metadata_batch_reuses_lazy_chunker_and_reports_separate_timings(tmp_pat
 
 
 def test_metadata_batch_dry_run_does_not_initialize_shared_chunker(tmp_path, monkeypatch):
-    import corpus_pipeline.metadata.chunking as chunking
-    monkeypatch.setattr(chunking, "_semantic", lambda _: pytest.fail("dry run must not load embeddings"))
+    import corpus_pipeline.chunking.service as service
+    monkeypatch.setattr(service, "build_semantic_chunker",
+                        lambda *args, **kwargs: pytest.fail("dry run must not load embeddings"))
     source = tmp_path / "source.md"
     source.write_text("A prose document without legal structure.", encoding="utf-8")
     result = discover_metadata([source], PipelineConfig(stage_output_dir=tmp_path / "out",

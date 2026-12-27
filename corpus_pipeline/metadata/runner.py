@@ -23,10 +23,10 @@ from .registry import FieldRegistry, normalize_label
 
 
 class _ReusableMetadataChunker:
-    """Create the selected Chonkie chunker lazily and reuse it for the current batch."""
+    """Build the canonical semantic chunker lazily and reuse it for the current batch."""
 
-    def __init__(self, config: PipelineConfig, kind: str):
-        self.config, self.kind = config, kind
+    def __init__(self, config: PipelineConfig):
+        self.config = config
         self.delegate = None
         self.initialization_error = None
         self.last_initialization_s = self.last_chunk_s = 0.0
@@ -40,10 +40,11 @@ class _ReusableMetadataChunker:
         if self.initialization_error is not None:
             raise self.initialization_error
         if self.delegate is None:
-            from .chunking import _neural, _semantic
+            from ..chunking.service import build_semantic_chunker
             started = time.perf_counter()
             try:
-                self.delegate = (_semantic if self.kind == "semantic" else _neural)(self.config)
+                self.delegate = build_semantic_chunker(
+                    self.config, chunk_size=self.config.metadata_chunk_tokens)[0]
             except Exception as error:
                 self.initialization_error = error
                 raise
@@ -154,11 +155,11 @@ def discover_metadata(paths: list[Path], config: PipelineConfig, *, dry_run: boo
     config.validate_metadata()
     if any(path.suffix.lower() not in {".txt", ".md"} for path in paths):
         raise ValueError("Metadata consumes cleaned TXT/MD; run extraction first.")
-    effective_chunker = config.metadata_chunker
-    if effective_chunker == "recursive" and config.metadata_semantic_enabled:
-        effective_chunker = "semantic"
-    if chunker is None and not dry_run and effective_chunker in {"semantic", "neural"}:
-        chunker = _ReusableMetadataChunker(config, effective_chunker)
+    # The canonical strategy decides: semantic builds the Chonkie chunker once;
+    # integrity (including the deprecated neural alias) never initializes one.
+    from ..chunking.service import chunking_strategy
+    if chunker is None and not dry_run and chunking_strategy(config) == "semantic":
+        chunker = _ReusableMetadataChunker(config)
     output = config.stage_output_dir / "metadata"
     prepared, failed = [], []
     for path in sorted(set(paths), key=lambda item: str(item)):
