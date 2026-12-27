@@ -58,9 +58,9 @@ disabled independently of deterministic semantic corrections. Corrections never 
 In Synthesis, select cleaned TXT/MD. **1. Chunk text** uses the existing metadata preparer with
 metadata model calls disabled; cheap deterministic legal observations may also be written.
 **2. Extract metadata** uses the same source slices and can call the configured metadata model
-only when enabled. Disable metadata dry run to write chunks; dry run only writes a plan. Legal
-structure takes priority; generic text uses optional Chonkie or an explicitly degraded recursive
-fallback. Source offsets refer to the decoded original text, including Windows CRLF characters.
+only when enabled. Legal structure takes priority; generic text goes through the canonical
+chunking service (Chonkie proposals when enabled, explicitly degraded integrity fallback
+otherwise). Source offsets refer to the decoded original text, including Windows CRLF characters.
 Chunk concatenation exactly reconstructs that text. Unknown metadata is never invented.
 
 **3. Generate questions** consumes the saved `chunking/chunks.jsonl`, validates each question and
@@ -210,20 +210,19 @@ fallback later succeeds. Context chunks retain preambles/page markers, enabling 
 Legal article/chapter boundaries always take priority over similarity.
 
 Optional install: `.\.venv\Scripts\python.exe -m pip install -r requirements-semantic.txt`.
-Chonkie **1.7.0** is pinned; its published wheel's constructor/source was checked. It retains
-`embedding_model`, `threshold`, `chunk_size`, `similarity_window`, `skip_window`, `delim`, and
-`include_delim`; returned chunks retain `text`, `start_index`, `end_index`, and `token_count`.
-The adapter checks the installed distribution version before importing optional/native modules.
-On the existing Windows/Python 3.15.1 venv, binary resolution and source installation were tried:
-`chonkie-core 0.10.2` offers no compatible wheel, and its PyO3 0.27.2 build rejects Python 3.15
-(maximum supported version 3.14). No alternate venv or forced ABI compatibility override is used.
-When upstream native dependencies support this interpreter, rerun the optional requirements install.
-Until then, semantic initialization/import failure selects the existing deterministic fallback.
-Verification on Python 3.15.1: **172 tests passed, 2 optional real-package tests skipped** because
-Chonkie could not be installed. The published 1.7.0 wheel was inspected without importing it.
-Tests use fake chunkers, plus optional real-package tests with local fake embeddings and a character
-tokenizer: they verify import/API, Unicode/CRLF offsets and reconstruction without model/network
-access. Absence of the optional package skips those tests; a broken installed import fails them.
+Chonkie **1.7.0** is pinned; its public constructors and `Chunk` fields were checked against the
+installed distribution. It retains `embedding_model`, `threshold`, `chunk_size`, `similarity_window`,
+`skip_window`, `delim`, and `include_delim`; returned chunks retain `text`, `start_index`,
+`end_index`, and `token_count`. The canonical service (`corpus_pipeline/chunking/service.py`) checks
+the installed distribution version before importing optional/native modules and raises on a mismatch.
+On the existing Windows/Python 3.12.16 venv, `chonkie 1.7.0` and `chonkie-core 0.10.2` are installed
+and import successfully; every flow goes through the canonical plan: structure sections are hard
+boundaries, Chonkie proposes the sentence boundaries per section, and the deterministic integrity
+fallback (`recursive` plan) re-splits anything the chunker cannot reproduce exactly — the planner
+used and the reason are recorded in every artifact. Tests use fake chunkers, plus optional real-package
+tests with local fake embeddings and a character tokenizer: they verify import/API, Unicode/CRLF
+offsets and reconstruction without model/network access. Absence of the optional package skips those
+tests; a broken installed import fails them.
 **Real embeddings and Arabic/French boundary quality remain unvalidated here.** No model weights
 were downloaded. Enable semantic chunking
 separately and supply an embedding identifier/local model explicitly. A non-dry enabled run may
@@ -294,7 +293,8 @@ rejected evidence remain reviewable instead of entering training.
 |---|---|
 | `models.py` | Typed metadata/evidence/field contracts, versioned optional-field deserialization |
 | `metadata/legal.py` | `legal_extract`, dates, source evidence and page mapping |
-| `metadata/chunking.py` | `chunk_document`, lazy optional Chonkie adapter, `recursive_spans` fallback |
+| `metadata/chunking.py` | Thin adapter: canonical `plan_chunks` call + legal page mapping |
+| `chunking/service.py` | Canonical chunking plan: structure sections, Chonkie 1.7.0 proposals, integrity fallback, dry runs |
 | `metadata/extraction.py`, `metadata/prompt.txt` | Generic prompt and `validate_observations` |
 | `metadata/registry.py` | `FieldRegistry`, conservative matching, promotion, replay and `migrate` |
 | `metadata/runner.py` | `discover_metadata`, budget/cache, reconciliation/artifacts, provenance references |
@@ -994,7 +994,7 @@ Paths below are relative to repository root.
 | corpus_pipeline/ocr/base.py | OCRAdapter protocol, probe_image, shared retries and safe error redaction |
 | corpus_pipeline/ocr/openai_compatible.py | Endpoint construction, vision payload/response parsing |
 | corpus_pipeline/ocr/basalt.py | Basalt local adapter defaults (loopback, keyless) |
-| corpus_pipeline/chunking/ | sentences.py (SaT + deterministic fallback), chunker.py, contextualize.py, judge.py, export.py, runner.py, embedder.py, prompts/ |
+| corpus_pipeline/chunking/ | service.py (canonical plan), chunker.py (Chunk materialization), sentences.py (deterministic sentence layer), embedder.py, contextualize.py, judge.py, export.py, runner.py, prompts/ |
 | corpus_pipeline/ocr/registry.py | create_adapter/register_adapter/provider ordering |
 | corpus_pipeline/ocr/__init__.py | Adapter factory exports |
 | corpus_pipeline/rules/__init__.py | apply_rules order and per-family counters |
@@ -1171,7 +1171,7 @@ and an automated “release to production” workflow are not implemented.
 
 ## 6. How to run and worked example
 
-Use the existing Python 3.15 venv. No installs/downloads are necessary to exercise the offline
+Use the existing Python 3.12 venv. No installs/downloads are necessary to exercise the offline
 example or current tests.
 
 ~~~powershell
@@ -1537,39 +1537,38 @@ This demonstrates the mechanism, not a guarantee that every real graph is recove
 | Recovery of missing chart data / OCR content | Outside scope | Original content preserved, never invented |
 | Real-provider segmentation improvement | Unvalidated | No live credentials or paid tests used |
 
-## Chunking stage (structure + semantic, stage 7)
+## Chunking stage (canonical Chonkie plan, stage 7)
 
-`corpus_pipeline/chunking/` turns cleaned TXT/MD into retrieval-ready chunks. Optional
+`corpus_pipeline/chunking/` turns cleaned TXT/MD into retrieval-ready chunks through one canonical
+plan (`service.py::plan_chunks`) shared by stage 7, agent/metadata chunking, CLI and GUI. Optional
 dependencies (`requirements-semantic.txt`, `requirements-embedding.txt`) are never installed or
 downloaded at runtime; every model-backed path degrades explicitly with a recorded reason.
 
-### Sentence segmentation (`sentences.py`)
+### Canonical plan (`service.py`)
 
-wtpsplit SaT (`segment-any-text/sat-3l-sm`, lazy-loaded, optional) segments each block; its
-sentence strings are mapped monotonically back onto exact cleaned-source offsets. The source is
-never normalized — only whole adjacent sentences are grouped. If SaT is unavailable, fails, or
-returns text that is not an exact substring of the source, the deterministic Arabic-aware splitter
-(`.!?؟؛` terminators, abbreviation/decimal guards, RTL/LTR/ALM format marks) takes over. The
-recorded method is `sat | deterministic | mixed | unused` plus a reason string that travels into
-`chunking-summary.json` — degradation is never silent. wtpsplit 1.x (`SaT.from_pretrained`,
-`segment()`) and 2.x (`SaT(name)`, `split()`, hub-prefix dedup) are both supported.
+Structure sections are detected first: page markers, headings, articles, notes entries — hard
+boundaries that keep a section's text together and carry page provenance. Within each section the
+canonical plan either (a) proposes boundaries with Chonkie 1.7.0 `SemanticChunker`
+(`local://Qwen/Qwen3-Embedding-8B` @ 4096, prefix-free, L2-renormalized; Arabic/French/English
+delimiters, abbreviation- and decimal-safe) or (b) falls back to the deterministic integrity
+planner: safe sentence spans (`.!?؟؛` terminators, abbreviation/decimal guards, RTL/LTR/ALM format
+marks), merged under `CHUNK_MIN_TOKENS`/`CHUNK_MAX_TOKENS` and bounded in UTF-8 bytes. Every
+proposal is validated (exact slices, contiguous ordered reconstruction, size caps); anything
+unrepresentable is re-split at safe sentence limits and the planner used plus the reason are
+recorded in every artifact — degradation is never silent. A cut never falls inside a page-marker
+line. Boundary kinds: `structure | semantic | degraded` — degraded content outranks the close
+mechanism. `METADATA_CHUNKER=neural` is a deprecated alias resolving to the integrity fallback.
+Every chunk keeps `source_file`, `source_sha256`, exact char offsets into the cleaned text, pages,
+section path, language, boundary kind, and degraded flag. `chunk_document_with_report` adds a
+`ChunkingReport`. Embeddings are used only for boundary decisions; the model revision, dimension,
+normalization, and prompt policy are recorded in the artifacts (`embedder.describe()`) so the
+downstream VDB cutover contract is explicit — no code here touches the VDB.
 
-### Chunker (`chunker.py`)
+### Chunk materialization (`chunker.py`)
 
-Structural blocks first: page markers, headings, articles, paragraph groups — hard boundaries that
-never split inside an article ruling. Within a block, sentence candidates are embedded
-(`local://Qwen/Qwen3-Embedding-8B` @ 4096, prefix-free, L2-renormalized, batched) and split at
-similarity valleys with per-language thresholds (`CHUNK_SIMULARITY_THRESHOLD_AR/FR/EN`, default
-`CHUNK_SIMULARITY_THRESHOLD=0.55` for shared text); merged groups respect min/max token bounds
-(`CHUNK_MIN_TOKENS=200`, `CHUNK_MAX_TOKENS=600`). Oversized blocks are re-fragmented at SaT-aligned
-spans; a single over-limit sentence is hard-split at words and flagged `degraded`. Boundary kinds:
-`structure | semantic | degraded` — degraded content outranks the close mechanism. Every chunk keeps
-`source_file`, `source_sha256`, exact char offsets into the cleaned text, pages, section path,
-language, boundary kind, and degraded flag. `chunk_document_with_report` adds a `ChunkingReport`
-(documentation, segmentation methods/reasons, semantic diagnostics). Embeddings are used only for
-boundary decisions; the model revision, dimension, normalization, and prompt policy are recorded in
-the artifacts (`embedder.describe()`) so the downstream VDB cutover contract is explicit — no code
-here touches the VDB.
+`plan_chunks` owns the boundaries; `chunker.py` materializes the spans into `Chunk` records with
+deterministic context headers, `document_id_for`/`extract_title`/`extract_date` provenance helpers
+and `PAGE_PATTERN`.
 
 ### Contextualization (`contextualize.py`, prompt v2)
 
@@ -1599,6 +1598,7 @@ contract: contextual text when present, offsets, `primary_category`, pages, prov
 `judge.jsonl`, `judge-summary.json` (overall + per-language means and deltas), `chunking-summary.json`
 (documents, chunks, tokens, embedder description, per-document segmentation/semantic diagnostics,
 contextualization pass summary). CLI: `--chunk` (+ `--no-semantic`, `--no-contextualize`),
-`--judge-chunks`, `--export-chunks`; tri-state flags follow the config when absent. GUI: tab
-**7 - Chunking** (uploads/folder, semantic + contextualize checkboxes, stage output, artifact
-downloads).
+`--judge-chunks`, `--export-chunks`; tri-state flags follow the config when absent. GUI: the
+**Préparer les contenus** page carries the chunking strategy, the **Créer / rafraîchir les chunks**
+button (agent chunks) and the **Découper, contextualiser et exporter (stage 7)** continuation
+(same files/strategy, headers + contextualization + judge + Qdrant export), with artifact downloads.

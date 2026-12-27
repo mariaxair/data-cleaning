@@ -29,33 +29,36 @@ CLI artifacts live under `data/training/metadata/` (GUI: `data/synthesis/metadat
 `summary.json`. Dry runs write only `plan.json`/`dry-run-summary.json`. Reruns reuse
 validated request caches and count each content-identical document once per registry field.
 
-Semantic and neural chunking are optional: install `requirements-semantic.txt` only if needed.
+Semantic chunking is optional: install `requirements-semantic.txt` only if needed.
 Choose the strategy in the GUI's **Préparer les contenus** page, or set `METADATA_CHUNKER=recursive|semantic|neural`.
-The optional requirements include `accelerate`, required by the current Transformers `device_map` loading path.
-Semantic mode defaults to `Qwen/Qwen3-Embedding-8B` through sentence-transformers
+Every flow (stage 7, agent/metadata chunking, CLI, GUI) goes through one canonical chunking
+service (`corpus_pipeline/chunking/service.py`): structure sections (headings, articles, page
+markers) are detected as metadata and hard boundaries, Chonkie **1.7.0** `SemanticChunker`
+proposes the boundaries per section, and a deterministic integrity fallback (`recursive` plan)
+re-splits anything the chunker cannot reproduce exactly. The fallback is named in every artifact —
+it is never presented as semantic quality. `METADATA_CHUNKER=neural` is a deprecated alias that
+resolves to the integrity fallback; `NeuralChunker` is no longer constructed. Semantic mode
+defaults to `Qwen/Qwen3-Embedding-8B` through sentence-transformers
 (`METADATA_EMBEDDING_MODEL=local://Qwen/Qwen3-Embedding-8B`): MRL-truncated to 4096 dimensions and
 renormalized, prefix-free (qwen3 style), CPU by default. Install `requirements-embedding.txt`
 (sentence-transformers + torch); the first live run caches the weights under the Hugging Face hub
 cache and never downloads during tests. Other `local://` model IDs, Chonkie-compatible embedding
-IDs, and local paths remain selectable. Neural mode defaults to
-`METADATA_NEURAL_MODEL=mirth/chonky_modernbert_base_1`, `METADATA_NEURAL_DEVICE=cpu`, and
-`METADATA_NEURAL_MIN_CHARS=10`. In Chonkie 1.7.0, NeuralChunker currently supports only
-`mirth/chonky_distilbert_base_uncased_1`, `mirth/chonky_modernbert_base_1`, and
-`mirth/chonky_modernbert_large_1`; third-party model IDs are rejected. Chonkie **1.7.0** and
-`chonkie-core 0.10.2` are installed and import successfully in this Python 3.15 venv; its public
+IDs, and local paths remain selectable. Chonkie **1.7.0** and
+`chonkie-core 0.10.2` are installed and import successfully in this Python 3.12.16 venv; its public
 constructors were checked. If another environment cannot install the optional native core, keep the
 deterministic fallback selected. The optional real Chonkie import/offset tests run when a compatible
 installation exists; they skip if Chonkie is absent and fail if an installed package cannot import.
 Offline fake adapters cover failure handling and exact reconstruction. No model weights are
 downloaded by tests.
 Real embeddings and Arabic/French boundary quality have **not** been benchmarked here.
-The default paragraph fallback preserves exact text and reports degraded mode explicitly.
+The default integrity fallback preserves exact text and reports degraded mode explicitly.
 Legal boundaries always take priority. Skip-window merging is rejected.
 
 See [the metadata engineering guide](docs/PIPELINE.md#metadata-discovery-shadow-stage) and
 [implementation status / remaining rollout work](docs/METADATA_DISCOVERY_PLAN.md#implementation-status).
-For a user-facing walkthrough of Chonkie inputs, chunk outputs, fallback validation, and evaluated
-neighbor referrals, see the [Chonkie chunking README](docs/CHONKIE_README.md).
+For a user-facing walkthrough of the canonical chunking plan, its inputs and outputs, fallback
+validation, and evaluated neighbor referrals, see
+[the chunking section of docs/PIPELINE.md](docs/PIPELINE.md#structure-semantic-chunking-stage-7).
 
 ### Chunk quality evaluation
 
@@ -138,15 +141,15 @@ See [the engineering guide](docs/PIPELINE.md#semantic-chunk-boundary-repair) for
 ### Structure+semantic chunking (stage 7)
 
 The chunking stage turns cleaned TXT/MD into retrieval-ready chunks with deterministic context
-headers and exact source provenance. Sentence boundaries come from wtpsplit SaT
-(`segment-any-text/sat-3l-sm`, optional dependency, lazy-loaded) aligned monotonically back onto the
-exact cleaned-source offsets; when SaT is unavailable, fails, or produces text that is not an exact
-substring of the source, the deterministic Arabic-aware splitter takes over and the reason is
-recorded in the artifact — never silent. Within each structural block (articles, headings, page
-markers, tables are hard boundaries), sentence candidates are embedded with
-`Qwen/Qwen3-Embedding-8B` @ 4096 dims and split at similarity valleys; per-language thresholds
-(`CHUNK_SIMULARITY_THRESHOLD_AR/FR/EN`, default `CHUNK_SIMULARITY_THRESHOLD=0.55`) are retuned from
-judge deltas, not guessed. Every chunk keeps source file, source sha256, char offsets into the
+headers and exact source provenance. It shares the canonical chunking plan with the
+agent/metadata preparation: structure sections (articles, headings, page markers, notes entries)
+are hard boundaries that keep a section's text together, Chonkie `SemanticChunker` proposes the
+boundaries inside each section (Arabic/French/English delimiters, abbreviation- and decimal-safe),
+and the integrity fallback re-splits anything unrepresentable at safe sentence limits — the
+planner used and the reason are recorded in every artifact, never silent. A cut never falls inside
+a page-marker line. Within the semantic path, sentence candidates are embedded with
+`Qwen/Qwen3-Embedding-8B` @ 4096 dims; the boundary threshold and similarity window come from
+`METADATA_SEMANTIC_THRESHOLD` / `METADATA_SIMILARITY_WINDOW`. Every chunk keeps source file, source sha256, char offsets into the
 cleaned text, pages, section path, language, boundary kind (`structure|semantic|degraded`), and a
 degraded flag. Offsets address the **cleaned** text, not the original PDF.
 
@@ -269,7 +272,7 @@ The GUI listens on the local Streamlit address printed at startup. Selecting a p
 | **Vue d'ensemble** | Artifact-based state under the output root, suggested next step, resume/restart. An empty folder is never presented as complete. |
 | **Importer / OCR** | Per-page routing, extraction/OCR, raw text and page reports in `data/ocr/`. Provider settings, uploads or a folder, optional connection test, progress, and downloads. Benchmarks are a collapsed panel here. |
 | **Nettoyer** | Independent format-cleaning and deterministic-correction switches; before/after previews, TXT and rule counters in `data/cleaning/`. |
-| **Préparer les contenus** | Chunking → metadata extraction → question agent → answer agent as distinct actions, plus optional theme discovery and the stage-7 structure+semantic chunking with Qdrant export. Optional Chonkie/embedding controls are here. |
+| **Préparer les contenus** | Chunking → metadata extraction → question agent → answer agent as distinct actions, plus optional theme discovery. One chunking strategy drives both the agent chunks and the stage-7 continuation (headers, contextualization, judge, Qdrant export). Optional Chonkie/embedding controls are here. |
 | **Contrôler** | Governance and review: screen/deduplicate `data/synthesis/qa.jsonl` (`data/governance/`), then score/repair governed QA (`data/review/`), with decisions and categories explained in the summaries. |
 | **Exporter** | Export accepted QA to `data/corpus/corpus.jsonl`, with separate provenance and summary. |
 | **Qualité & paramètres avancés** | Chunk/metadata/QA/review quality evaluations, annotated metadata evaluation, OCR benchmarks, and technical settings behind expanders. |
@@ -304,9 +307,9 @@ for deterministic checks only). LLM scores are triage signals, not ground truth.
 ```
 
 Run `.\.venv\Scripts\python.exe -m streamlit run app.py`, then follow the pages in order. On
-**Préparer les contenus**, disable the dry run to save actual chunks; **Créer / rafraîchir les
-chunks** makes no metadata API calls. Use **Extraire les métadonnées et rafraîchir les chunks** with
-**Extraction LLM** enabled for generic extraction. Then disable the agent dry run, choose a text
+**Préparer les contenus**, **Créer / rafraîchir les chunks** makes no metadata API calls. Use
+**Extraire les métadonnées et rafraîchir les chunks** with
+**Extraction LLM** enabled for generic extraction. Then choose a text
 model/key, run **Générer les questions**, and **Générer les réponses**.
 The answer button reuses question checkpoints; it also generates the existing public explanation.
 Dry runs create plans only, not usable new chunks/QA. Generic metadata and dialect checks remain
@@ -318,12 +321,13 @@ TXT/JSON downloads. Operational settings can be changed directly in the GUI: no 
 environment commands or configuration-file edits are needed. Advanced controls stay collapsed.
 Edits override only the current session and are never written to `.env` or `config.py`.
 
-- **Metadata / chunking (Préparer les contenus):** select deterministic recursive, Chonkie SemanticChunker, or Chonkie
-  NeuralChunker. Semantic mode defaults to the local `local://Qwen/Qwen3-Embedding-8B` embedder
-  (sentence-transformers, MRL 4096) and exposes boundary parameters; neural mode exposes model,
-  device, and minimum chunk characters. Neural defaults to `mirth/chonky_modernbert_base_1` on CPU.
-  The first live semantic run loads the local embedder; neural runs may download model weights.
-  Disable **Dry-run (aucun appel modèle)** to run the selected chunker. Metadata API extraction has its own checkbox (**Extraction LLM**) and
+- **Metadata / chunking (Préparer les contenus):** select the integrity fallback (deterministic
+  recursive), Chonkie SemanticChunker, or the deprecated NeuralChunker alias (resolves to the
+  integrity fallback). Semantic mode defaults to the local `local://Qwen/Qwen3-Embedding-8B` embedder
+  (sentence-transformers, MRL 4096) and exposes boundary parameters.
+  The first live semantic run loads the local embedder. The stage-7 continuation
+  (**Découper, contextualiser et exporter**) reuses the same files and strategy and adds headers,
+  provenance, contextualization and the Qdrant export. Metadata API extraction has its own checkbox (**Extraction LLM**) and
   model field.
 - **OCR (Importer / OCR):** page markers/template, languages (including custom hints), routing
   thresholds, DPI, concurrency, retries, benchmark options, force reprocessing, optional OCR connection

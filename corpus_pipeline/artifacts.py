@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -19,7 +20,16 @@ def atomic_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(text, encoding="utf-8", newline="\n")
-    temporary.replace(path)
+    for attempt in range(3):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError:
+            # Windows: a concurrent scan or indexer can briefly hold the fresh
+            # temporary file; retry before failing the whole write.
+            if attempt == 2:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def write_jsonl(path: Path, records: Iterable[dict]) -> None:

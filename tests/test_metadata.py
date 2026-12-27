@@ -1524,3 +1524,40 @@ def test_metadata_batch_dry_run_does_not_initialize_shared_chunker(tmp_path, mon
                                                          metadata_embedding_model="fake"), dry_run=True)
     assert result["model_calls"] == 0
     assert result["documents"][0]["chunker"] == "paragraph_recursive"
+
+
+# --- atomic write hardening ---------------------------------------------------------
+
+def test_atomic_text_retries_transient_windows_replace_locks(tmp_path, monkeypatch):
+    from pathlib import Path
+    from corpus_pipeline import artifacts
+    target = tmp_path / "artifact.json"
+    original_replace = Path.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(self, target):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise PermissionError(5, "Access is denied")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    artifacts.atomic_text(target, "content\n")
+    assert target.read_text(encoding="utf-8") == "content\n"
+    assert attempts["count"] == 3
+
+
+def test_atomic_text_fails_after_bounded_replace_locks(tmp_path, monkeypatch):
+    from pathlib import Path
+    from corpus_pipeline import artifacts
+    target = tmp_path / "artifact.json"
+    attempts = {"count": 0}
+
+    def locked_replace(self, target):
+        attempts["count"] += 1
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(Path, "replace", locked_replace)
+    with pytest.raises(PermissionError):
+        artifacts.atomic_text(target, "content\n")
+    assert attempts["count"] == 3
