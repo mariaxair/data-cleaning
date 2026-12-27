@@ -31,10 +31,12 @@ validated request caches and count each content-identical document once per regi
 Semantic and neural chunking are optional: install `requirements-semantic.txt` only if needed.
 Choose the strategy in the Synthesis → Chunking UI, or set `METADATA_CHUNKER=recursive|semantic|neural`.
 The optional requirements include `accelerate`, required by the current Transformers `device_map` loading path.
-Semantic mode defaults to the local multilingual model `qllama/bge-m3` through Ollama
-(`METADATA_EMBEDDING_MODEL=ollama://qllama/bge-m3`). Pull the model with `ollama pull qllama/bge-m3`,
-keep `ollama serve` running, and set `OLLAMA_HOST` only if it is not on `http://localhost:11434`.
-Other Chonkie-compatible embedding IDs or local paths remain selectable. Neural mode defaults to
+Semantic mode defaults to `Qwen/Qwen3-Embedding-8B` through sentence-transformers
+(`METADATA_EMBEDDING_MODEL=local://Qwen/Qwen3-Embedding-8B`): MRL-truncated to 4096 dimensions and
+renormalized, prefix-free (qwen3 style), CPU by default. Install `requirements-embedding.txt`
+(sentence-transformers + torch); the first live run caches the weights under the Hugging Face hub
+cache and never downloads during tests. Other `local://` model IDs, Chonkie-compatible embedding
+IDs, and local paths remain selectable. Neural mode defaults to
 `METADATA_NEURAL_MODEL=mirth/chonky_modernbert_base_1`, `METADATA_NEURAL_DEVICE=cpu`, and
 `METADATA_NEURAL_MIN_CHARS=10`. In Chonkie 1.7.0, NeuralChunker currently supports only
 `mirth/chonky_distilbert_base_uncased_1`, `mirth/chonky_modernbert_base_1`, and
@@ -132,6 +134,55 @@ page map exists. Large regions, ambiguous diagnoses, score regressions and insuf
 retain originals. `repair-report.json` is the completion marker; ignore derived artifacts without it.
 See [the engineering guide](docs/PIPELINE.md#semantic-chunk-boundary-repair) for checks and limits.
 
+### Structure+semantic chunking (stage 7)
+
+The chunking stage turns cleaned TXT/MD into retrieval-ready chunks with deterministic context
+headers and exact source provenance. Sentence boundaries come from wtpsplit SaT
+(`segment-any-text/sat-3l-sm`, optional dependency, lazy-loaded) aligned monotonically back onto the
+exact cleaned-source offsets; when SaT is unavailable, fails, or produces text that is not an exact
+substring of the source, the deterministic Arabic-aware splitter takes over and the reason is
+recorded in the artifact — never silent. Within each structural block (articles, headings, page
+markers, tables are hard boundaries), sentence candidates are embedded with
+`Qwen/Qwen3-Embedding-8B` @ 4096 dims and split at similarity valleys; per-language thresholds
+(`CHUNK_SIMULARITY_THRESHOLD_AR/FR/EN`, default `CHUNK_SIMULARITY_THRESHOLD=0.55`) are retuned from
+judge deltas, not guessed. Every chunk keeps source file, source sha256, char offsets into the
+cleaned text, pages, section path, language, boundary kind (`structure|semantic|degraded`), and a
+degraded flag. Offsets address the **cleaned** text, not the original PDF.
+
+```powershell
+# Chunk, contextualize, judge, and export in one pass:
+.\.venv\Scripts\python.exe cli.py --chunk --folder data/corpus --stage-output data
+# Judge existing chunk files separately, then export the Qdrant contract:
+.\.venv\Scripts\python.exe cli.py --judge-chunks data/chunking/chunks.jsonl --stage-output data
+.\.venv\Scripts\python.exe cli.py --export-chunks data/chunking/chunks.jsonl --stage-output data
+# Offline: no embedder, no model calls:
+.\.venv\Scripts\python.exe cli.py --chunk --folder data/corpus --no-semantic --no-contextualize --stage-output data
+```
+
+`--contextualize`/`--no-contextualize` and `--semantic`/`--no-semantic` are tri-state: absent means
+"follow the config" (`CHUNK_CONTEXTUALIZE`, `CHUNK_SEMANTIC`). Contextualization rewrites each chunk
+with the text model using a deterministic header (title, section path, pages, language, date) plus
+at most one preceding-chunk summary line; it resolves anaphora, materializes elided subjects, never
+translates, and ends with one scope line (`Portée :`/`Scope:`/`النطاق:`). Results are cached by
+content hash + model + prompt version in the SQLite text cache; failures carry a redacted reason and
+never kill the run. The judge scores a stratified held-out sample (language × boundary kind) on a
+0-5 standalone rubric — raw AND contextual — and reports per-language means and deltas.
+
+Files under `data/chunking/` (or the chosen stage output):
+
+- `chunks.jsonl`: rich records (raw text, contextual text, scope note, header, provenance, boundary,
+  segmentation method and reason, embedder description).
+- `chunks.export.jsonl`: the Qdrant payload contract (contextual text when present, offsets,
+  `primary_category`, pages, provenance).
+- `judge.jsonl` / `judge-summary.json`: per-chunk verdicts; overall and per-language raw vs
+  contextual means and deltas.
+- `chunking-summary.json`: documents, chunks, tokens, embedder description, per-document
+  segmentation/semantic diagnostics, and the contextualization pass summary.
+
+The VDB collection embedding of the final text is a downstream concern (ChatBot side); this repo
+records model revision, dimension, normalization, and prompt policy in the artifacts so the cutover
+contract is explicit. No code here touches the VDB.
+
 ## Automatic themes across all domains
 
 The Synthesis tab now defaults to **Automatic themes · all domains**. The configured text model
@@ -181,17 +232,18 @@ Python 3.10 or newer is required. On Windows, use the working Python executable 
     python --version
     python -m pip install -r requirements.txt
 
-Copy `.env.example` to `.env` and fill in the keys for the providers you use. There is one variable per provider, and the pipeline reads only the variable belonging to the selected provider:
+Copy `.env.example` to `.env`. The pipeline is local-first: one `ProviderProfile` per transport, and
+the pipeline reads only the variable belonging to the selected provider:
 
 | Provider id | GUI label | Key variable | Default base URL | Default model |
 | --- | --- | --- | --- | --- |
-| `heiyu` | HeiyuCode (OpenAI-compatible) | `HEIYU_API_KEY` | `https://www.heiyucode.com/v1` | `gpt-6.1-sol` |
-| `openai` | OpenAI | `OPENAI_API_KEY` | `https://api.openai.com/v1` | `gpt-4o-mini` |
-| `anthropic` | Anthropic | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` | `claude-sonnet-4-5` |
-| `google` | Google Gemini | `GOOGLE_API_KEY` | Gemini v1beta | `gemini-2.5-flash` |
-| `mistral` | Mistral | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` | `pixtral-12b-2409` |
-| `azure` | Azure OpenAI | `AZURE_OPENAI_API_KEY` | required | deployment name |
+| `basalt` | Basalt (local, default) | `BASALT_API_KEY` | `http://127.0.0.1:8080/v1` | `qwen4` |
 | `openai_compatible` | Other OpenAI-compatible | `OCR_API_KEY` | required | required |
+
+A loopback endpoint (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`) may be keyless: the key chain
+substitutes a placeholder so the OpenAI-compatible client never rejects an empty key. A keyless
+placeholder is never fabricated for a remote base URL — there, the provider key variable is
+required.
 
 `.env` is git-ignored. The shell environment takes priority over `.env`, and a non-empty key typed in the GUI takes priority for that session only. No key is ever written to logs or reports.
 
@@ -217,6 +269,7 @@ The GUI listens on the local Gradio address printed at startup. Selecting a prov
 | **4 - Governance** | Screen/deduplicate `data/synthesis/qa.jsonl`; write pass/manual/intercept/duplicates in `data/governance/`. |
 | **5 - Review** | Score/repair governed QA; accepted/rejected/manual and audit files in `data/review/`. |
 | **6 - Corpus** | Export accepted QA to `data/corpus/corpus.jsonl`, with separate provenance and summary. |
+| **7 - Chunking** | Structure+semantic chunking of cleaned TXT/MD: context headers, exact source provenance, optional LLM contextualization, standalone judge, Qdrant export under `data/chunking/`. |
 
 Synthesis writes `data/synthesis/chunking/chunks.jsonl`, `metadata/`,
 `questions/questions.jsonl`, `answers/answers.jsonl`, and `qa.jsonl`. Chunk exports carry source text,
@@ -262,11 +315,12 @@ environment commands or configuration-file edits are needed. Advanced controls s
 Edits override only the current session and are never written to `.env` or `config.py`.
 
 - **Metadata / Chunking:** select deterministic recursive, Chonkie SemanticChunker, or Chonkie
-  NeuralChunker. Semantic mode defaults to the local `ollama://qllama/bge-m3` embedder and exposes
-  boundary parameters; neural mode exposes model, device, and minimum chunk characters. Neural
-  defaults to `mirth/chonky_modernbert_base_1` on CPU. The first live semantic run uses the running
-  Ollama server; neural runs may download model weights. Disable **Dry run** to run the selected
-  chunker. Metadata API extraction has its own checkbox and model field.
+  NeuralChunker. Semantic mode defaults to the local `local://Qwen/Qwen3-Embedding-8B` embedder
+  (sentence-transformers, MRL 4096) and exposes boundary parameters; neural mode exposes model,
+  device, and minimum chunk characters. Neural defaults to `mirth/chonky_modernbert_base_1` on CPU.
+  The first live semantic run loads the local embedder; neural runs may download model weights.
+  Disable **Dry run** to run the selected chunker. Metadata API extraction has its own checkbox and
+  model field.
 - **OCR:** page markers/template, languages (including custom hints), routing
   thresholds, DPI, concurrency, retries, benchmark options, force reprocessing, optional OCR connection
   test are available. **Cleaning** contains the independent format and semantic switches,
@@ -299,9 +353,9 @@ runtime `PipelineConfig` fields have a control or direct file/model/provider sel
 
 `config.py` holds one `ProviderProfile` per provider: its label, key variable, default base URL, default model, and notes. `PipelineConfig.__post_init__` fills an empty base URL or model from the active profile, so switching provider is just:
 
-    OCR_PROVIDER = "anthropic"   # or select it in the GUI
+    OCR_PROVIDER = "basalt"   # default; or "openai_compatible" for any local server
 
-No pipeline code changes are involved. A base URL entered without a path (for example `https://www.heiyucode.com`) is normalized to `/v1/chat/completions` by the OpenAI-compatible adapter.
+No pipeline code changes are involved. A base URL entered without a path (for example `http://127.0.0.1:8080`) is normalized to `/v1/chat/completions` by the OpenAI-compatible adapter. Loopback hosts accept an empty key (a placeholder is substituted for the client); remote hosts require the provider's key variable.
 
 `--test-connection` sends a small text-bearing PNG (not a 1x1 image) because some gateways reject degenerate images. Authentication failures name the expected environment variable, and provider error messages are redacted before they reach logs or the GUI.
 
