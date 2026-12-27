@@ -1510,6 +1510,7 @@ def test_chunk_repair_cli_flags_and_zero_budget_artifacts(tmp_path, monkeypatch,
         cli.main()
     assert exc.value.code == 2 and "require --chunk-evaluate" in capsys.readouterr().err
     monkeypatch.setattr(sys, "argv", ["cli.py", "--chunk-evaluate", str(chunks), "--chunk-repair",
+                                     "--chunk-judge-mode", "llm",
                                      "--chunk-judge-max-calls", "0", "--chunk-repair-max-calls", "0",
                                      "--stage-output", str(tmp_path / "out")])
     assert cli.main() == 0

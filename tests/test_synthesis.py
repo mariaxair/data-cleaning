@@ -105,12 +105,18 @@ def test_dry_run_and_missing_live_configuration(tmp_path, monkeypatch):
     fake = FakeGeneration()
     assert synthesize([path], config, dry_run=True, adapter=fake)["selected_units"] == 1
     assert not fake.calls
+    # .env may define SYNTHESIS_MODEL; the live-config check must not depend on it.
+    config.synthesis_model = ""
     with pytest.raises(ValueError, match="SYNTHESIS_MODEL"):
         CompatibleGenerationAdapter(config)
     monkeypatch.delenv(config.api_key_env, raising=False)
     monkeypatch.delenv("OCR_API_KEY", raising=False)
+    monkeypatch.delenv("BASALT_API_KEY", raising=False)
+    # A remote base URL: the keyless-loopback placeholder must not apply here.
     with pytest.raises(RuntimeError, match="requires an API key"):
-        CompatibleGenerationAdapter(replace(config, synthesis_model="fake", ocr_api_key=""))
+        CompatibleGenerationAdapter(replace(
+            config, synthesis_model="fake", ocr_provider="openai_compatible", ocr_api_key="",
+            ocr_base_url="https://remote.example/v1", ocr_model="text-model"))
 
 
 def test_invalid_responses_are_bounded_and_not_exported(tmp_path):
@@ -208,6 +214,8 @@ def test_saved_chunks_question_then_answer_resume_and_joradp_schema(tmp_path):
     assert answer["uuid"] == question["uuid"] == "stable-chunk"
     assert answer["instruction"] in answer["prompt_A"] and SOURCE in answer["prompt_Q"]
     examples = Path("data_processing_examples/joradp")
+    if not examples.is_dir():
+        pytest.skip("JORADP export examples are gitignored local reference data.")
     for directory, record in (("合成Q", question), ("合成A", answer)):
         example = read_jsonl(next((examples / directory).glob("*.jsonl")))[0]
         assert set(example) <= set(record)
