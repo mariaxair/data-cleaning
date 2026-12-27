@@ -2,7 +2,8 @@
 
 ## Metadata discovery (opt-in, shadow mode)
 
-Use **Synthesis → Chunking / Metadata** in the GUI or the legacy CLI commands below after extraction.
+Use **Préparer les contenus** in the GUI (chunking and metadata extraction are separate actions
+there) or the legacy CLI commands below after extraction.
 Legal syntax is recognized deterministically only to preserve document/article boundaries and
 route downstream synthesis. Content metadata for all readable document types, including legal
 identifiers and types, comes from open-ended, evidence-backed model observations when explicitly
@@ -29,7 +30,7 @@ CLI artifacts live under `data/training/metadata/` (GUI: `data/synthesis/metadat
 validated request caches and count each content-identical document once per registry field.
 
 Semantic and neural chunking are optional: install `requirements-semantic.txt` only if needed.
-Choose the strategy in the Synthesis → Chunking UI, or set `METADATA_CHUNKER=recursive|semantic|neural`.
+Choose the strategy in the GUI's **Préparer les contenus** page, or set `METADATA_CHUNKER=recursive|semantic|neural`.
 The optional requirements include `accelerate`, required by the current Transformers `device_map` loading path.
 Semantic mode defaults to `Qwen/Qwen3-Embedding-8B` through sentence-transformers
 (`METADATA_EMBEDDING_MODEL=local://Qwen/Qwen3-Embedding-8B`): MRL-truncated to 4096 dimensions and
@@ -91,8 +92,8 @@ when the derived file is selected as input, while retaining the original chunk t
 
 ### Optional semantic boundary repair
 
-In **Synthesis**, select **Judge mode: llm**, enable **Repair defective chunk boundaries after
-evaluation**, and choose the additional call budget. The displayed character/token limits also apply
+On **Qualité & paramètres avancés**, select judge mode `llm`, enable **Réparation optionnelle**,
+and set the additional **Budget de réparation**. The displayed character/token limits also apply
 to repair. Chonkie still performs the initial segmentation; the judge identifies defective boundaries
 without assuming Markdown heading levels. A referral or a low score alone never triggers a repair.
 The offline heuristic judge does not produce boundary assessments, so repair is skipped when it is
@@ -123,8 +124,8 @@ Files under `data/synthesis/chunking/`:
 - `evaluation-repaired.json`, `repair-report.json`: score coverage, decisions, provenance and call counts.
 - `repair-cache/`: validated initial-judge, proposal and rescoring responses for restart.
 
-Choose **Original chunks**, **Chunks with referrals**, or **Repaired chunks** explicitly in the
-agent-input selector. Evaluation never changes that selection automatically. Custom paths/uploads
+Choose **Chunks originaux**, **Chunks avec renvois**, or **Chunks réparés** explicitly in the
+**Chunks fournis aux agents** selector. Evaluation never changes that selection automatically. Custom paths/uploads
 remain available. Changed spans or referenced context invalidate incompatible generation checkpoints.
 
 Repair selects source offsets only: it cannot rewrite text, delete footers, restore missing chart
@@ -185,17 +186,19 @@ contract is explicit. No code here touches the VDB.
 
 ## Automatic themes across all domains
 
-The Synthesis tab now defaults to **Automatic themes · all domains**. The configured text model
+Theme discovery (**Découverte de thèmes (optionnelle)** on **Préparer les contenus**) now defaults
+to **Thèmes automatiques · tous domaines**. The configured text model
 discovers each document's theme and a short thematic summary, then groups documents by meaning.
 You do not supply a list of themes, keyword rules, or a manual override for every file.
 The legal screening mode remains available for compatibility.
 
-1. Select a folder of cleaned TXT/MD documents in Synthesis and the text model/provider.
-2. To inspect themes before creating QA, select **Discover/group themes only**.
-3. Turn **Dry run** off to permit model discovery. Dry run uses cached themes if available;
+1. Select a folder of cleaned TXT/MD documents in **Préparer les contenus** and the text model/provider.
+2. To inspect themes before creating QA, open **Découverte de thèmes (optionnelle)** and click
+   **Découvrir les thèmes**.
+3. Turn **Dry-run (aucun appel modèle)** off to permit model discovery. Dry run uses cached themes if available;
    otherwise it shows pending themes and plans generic passages without any model calls.
-4. Set **Maximum model calls for theme discovery and grouping** to your intended budget.
-   This limit is separate from **Maximum units**, which caps QA generation only.
+4. Set **Appels thèmes maximum** to your intended budget.
+   This limit is separate from **Échantillon maximum**, which caps QA generation only.
 5. Run the stage. The theme table displays the groups and member files; topics.json contains
    per-document themes, confidence, warnings, and group membership. No original files are moved.
 
@@ -219,9 +222,9 @@ for costs, cache behavior, new settings, and limitations of model-based grouping
 
 This project extracts and cleans PDF, TXT, Markdown, and DOCX files for downstream model training. PDF routing is page by page: good text layers are kept, low text or image dominated pages go to OCR, and corrupted text layers are marked SUSPECT and sent to OCR. OCR results are cached by rendered page hash, provider, model, and endpoint. File completion records make successful runs resumable.
 
-Files and pages are processed concurrently. A batch runs up to `FILE_CONCURRENCY` files at once, each file OCRs up to `PAGE_CONCURRENCY` pages at once, and `OCR_CONCURRENCY` caps simultaneous provider calls across the whole run. Defaults are 4/4/4; lower them if the provider rate-limits the account, or raise them for more throughput. Setting a limit to `0` removes that cap: `PAGE_CONCURRENCY=0` submits every scanned page of a document at once, and `OCR_CONCURRENCY=0` removes the batch-wide provider cap, so it must also be `0` if all pages should run together. `FILE_CONCURRENCY=0` starts every document immediately. These are exposed in the GUI under **Concurrency** in the OCR tab. Unlimited bursts can exhaust memory or trigger provider throttling; raise limits gradually. Page order in the output is always the original PDF order, and a failed page never aborts the rest of the document.
+Files and pages are processed concurrently. A batch runs up to `FILE_CONCURRENCY` files at once, each file OCRs up to `PAGE_CONCURRENCY` pages at once, and `OCR_CONCURRENCY` caps simultaneous provider calls across the whole run. Defaults are 4/4/4; lower them if the provider rate-limits the account, or raise them for more throughput. Setting a limit to `0` removes that cap: `PAGE_CONCURRENCY=0` submits every scanned page of a document at once, and `OCR_CONCURRENCY=0` removes the batch-wide provider cap, so it must also be `0` if all pages should run together. `FILE_CONCURRENCY=0` starts every document immediately. These are exposed in the GUI on the **Importer / OCR** page (**Documents à la fois**, **Pages par document**, **Appels OCR au total**). Unlimited bursts can exhaust memory or trigger provider throttling; raise limits gradually. Page order in the output is always the original PDF order, and a failed page never aborts the rest of the document.
 
-The GUI uses Gradio because it provides a compact local interface for masked settings, file uploads, progress, tables, previews, and downloads without a separate frontend build.
+The GUI uses Streamlit because it provides a compact local interface for masked settings, file uploads, progress, tables, previews, and downloads without a separate frontend build. Launch it with `streamlit run app.py`.
 
 ## Setup
 
@@ -257,19 +260,19 @@ required.
     python cli.py --no-benchmark .\data\raw\law.pdf
     python cli.py --reference-dir data/reference .\data\raw\law.pdf
     python cli.py --compare-benchmarks
-    python app.py
+    python -m streamlit run app.py
 
-The GUI listens on the local Gradio address printed at startup. Selecting a provider automatically loads that provider's base URL, model, and API key (from `.env`), so switching providers only requires choosing it from the dropdown. Typed values override `.env` for the current session only. The GUI has one tab per pipeline stage (all new GUI outputs default under `data/`):
+The GUI listens on the local Streamlit address printed at startup. Selecting a provider automatically loads that provider's base URL, model, and API key (from `.env`), so switching providers only requires choosing it from the dropdown. Typed values override `.env` for the current session only. The GUI has one page per pipeline stage (all new GUI outputs default under `data/`):
 
-| Tab | Purpose |
+| Page | Purpose |
 | --- | --- |
-| **1 - OCR** | Per-page routing, extraction/OCR, raw text and page reports in `data/ocr/`. Benchmarks are a collapsed panel here. |
-| **2 - Cleaning** | Independent format-cleaning and deterministic-correction switches; previews, TXT and rule counters in `data/cleaning/`. |
-| **3 - Synthesis** | Chunking → metadata extraction → question agent → answer agent. Optional Chonkie/embedding controls are here. |
-| **4 - Governance** | Screen/deduplicate `data/synthesis/qa.jsonl`; write pass/manual/intercept/duplicates in `data/governance/`. |
-| **5 - Review** | Score/repair governed QA; accepted/rejected/manual and audit files in `data/review/`. |
-| **6 - Corpus** | Export accepted QA to `data/corpus/corpus.jsonl`, with separate provenance and summary. |
-| **7 - Chunking** | Structure+semantic chunking of cleaned TXT/MD: context headers, exact source provenance, optional LLM contextualization, standalone judge, Qdrant export under `data/chunking/`. |
+| **Vue d'ensemble** | Artifact-based state under the output root, suggested next step, resume/restart. An empty folder is never presented as complete. |
+| **Importer / OCR** | Per-page routing, extraction/OCR, raw text and page reports in `data/ocr/`. Provider settings, uploads or a folder, optional connection test, progress, and downloads. Benchmarks are a collapsed panel here. |
+| **Nettoyer** | Independent format-cleaning and deterministic-correction switches; before/after previews, TXT and rule counters in `data/cleaning/`. |
+| **Préparer les contenus** | Chunking → metadata extraction → question agent → answer agent as distinct actions, plus optional theme discovery and the stage-7 structure+semantic chunking with Qdrant export. Optional Chonkie/embedding controls are here. |
+| **Contrôler** | Governance and review: screen/deduplicate `data/synthesis/qa.jsonl` (`data/governance/`), then score/repair governed QA (`data/review/`), with decisions and categories explained in the summaries. |
+| **Exporter** | Export accepted QA to `data/corpus/corpus.jsonl`, with separate provenance and summary. |
+| **Qualité & paramètres avancés** | Chunk/metadata/QA/review quality evaluations, annotated metadata evaluation, OCR benchmarks, and technical settings behind expanders. |
 
 Synthesis writes `data/synthesis/chunking/chunks.jsonl`, `metadata/`,
 `questions/questions.jsonl`, `answers/answers.jsonl`, and `qa.jsonl`. Chunk exports carry source text,
@@ -300,45 +303,46 @@ for deterministic checks only). LLM scores are triage signals, not ground truth.
 .\.venv\Scripts\python.exe cli.py --qa-quality-evaluate data/training/synthesis/qa.jsonl --quality-judge-max-calls 0
 ```
 
-Run `.\.venv\Scripts\python.exe app.py`, then follow the six tabs in order. In Synthesis,
-disable its metadata dry run to save actual chunks; **1. Chunk text** makes no metadata API calls.
-Use **2. Extract metadata** with the model checkbox enabled for generic extraction. Then disable
-the agent dry run, choose a text model/key, run **3. Generate questions**, and **4. Generate answers**.
+Run `.\.venv\Scripts\python.exe -m streamlit run app.py`, then follow the pages in order. On
+**Préparer les contenus**, disable the dry run to save actual chunks; **Créer / rafraîchir les
+chunks** makes no metadata API calls. Use **Extraire les métadonnées et rafraîchir les chunks** with
+**Extraction LLM** enabled for generic extraction. Then disable the agent dry run, choose a text
+model/key, run **Générer les questions**, and **Générer les réponses**.
 The answer button reuses question checkpoints; it also generates the existing public explanation.
 Dry runs create plans only, not usable new chunks/QA. Generic metadata and dialect checks remain
 explicitly degraded/pending when no model is enabled. Offline Review can route records to manual;
 Corpus never promotes them automatically.
 
-The OCR tab keeps uploads/folder selection, per-file and per-page reports, raw text previews, and
+The OCR page keeps uploads/folder selection, per-file and per-page reports, raw text previews, and
 TXT/JSON downloads. Operational settings can be changed directly in the GUI: no PowerShell
 environment commands or configuration-file edits are needed. Advanced controls stay collapsed.
 Edits override only the current session and are never written to `.env` or `config.py`.
 
-- **Metadata / Chunking:** select deterministic recursive, Chonkie SemanticChunker, or Chonkie
+- **Metadata / chunking (Préparer les contenus):** select deterministic recursive, Chonkie SemanticChunker, or Chonkie
   NeuralChunker. Semantic mode defaults to the local `local://Qwen/Qwen3-Embedding-8B` embedder
   (sentence-transformers, MRL 4096) and exposes boundary parameters; neural mode exposes model,
   device, and minimum chunk characters. Neural defaults to `mirth/chonky_modernbert_base_1` on CPU.
   The first live semantic run loads the local embedder; neural runs may download model weights.
-  Disable **Dry run** to run the selected chunker. Metadata API extraction has its own checkbox and
+  Disable **Dry-run (aucun appel modèle)** to run the selected chunker. Metadata API extraction has its own checkbox (**Extraction LLM**) and
   model field.
-- **OCR:** page markers/template, languages (including custom hints), routing
+- **OCR (Importer / OCR):** page markers/template, languages (including custom hints), routing
   thresholds, DPI, concurrency, retries, benchmark options, force reprocessing, optional OCR connection
-  test are available. **Cleaning** contains the independent format and semantic switches,
+  test are available. **Nettoyer** contains the independent format and semantic switches,
   correction tables and aggregated rule-counter downloads.
-- **Synthesis:** screening mode, discovery-only, dry run, budgets, generation limits, segmentation,
+- **Synthesis (Préparer les contenus):** screening mode, discovery-only, dry run, budgets, generation limits, segmentation,
   screening/override files and metadata provenance references are available. Overrides default to
   empty, so a missing optional example file cannot block a run.
-- **Governance/review:** shared language/dialect controls select lexicon or local MARBERT and their
+- **Governance/review (Contrôler):** shared language/dialect controls select lexicon or local MARBERT and their
   paths/thresholds. Review adds a model toggle, repair limit and response token limit.
-- **Metadata evaluation:** upload annotations and set precision/recall/example thresholds in its
+- **Metadata evaluation (Qualité & paramètres avancés):** upload annotations and set precision/recall/example thresholds in its
   own panel. Benchmark comparison uses the shared history/reference folders.
 
-The GUI output root defaults to `data` and is selected once above the tabs; changing it updates
-the suggested inputs for Cleaning, Synthesis, Governance, Review and Corpus. Existing files are
+The GUI output root defaults to `data` and is selected once in the sidebar (**Racine de sortie**); changing it updates
+the suggested inputs for Cleaning, preparation, Governance, Review, Corpus and the evaluation paths. Existing files are
 not moved. Legacy CLI commands/default paths and `process_file`'s combined extraction/cleaning
 behavior remain compatible. Benchmark folders, dialect settings, and text-provider
-timeouts/retries also have one shared control group rather than copies in every tab. OCR retains
-its own transport settings. Text-provider/key/URL settings apply to Synthesis, Metadata and Review;
+timeouts/retries also have one shared control group rather than copies in every page. OCR retains
+its own transport settings. Text-provider/key/URL settings apply to preparation, metadata and review;
 the synthesis/review model and metadata model remain explicit separate choices. Emptying a model or
 override field really overrides its environment default. Explicit synthesis/governance/review uploads
 take precedence over prefilled input paths.
@@ -401,7 +405,7 @@ normalisation, and the full schema.
 
 ## Scope and limitations
 
-Stages 2.2–5 are now opt-in. Existing extraction invocations, concurrency, lam-alef repair, TXT bytes, and report fields retain their defaults. Stages 3–5 and benchmarking are available in the Gradio tabs, and the same stages remain available from the CLI for automation. See [docs/PIPELINE.md](docs/PIPELINE.md) for the engineering walkthrough, configuration reference, nine Mermaid diagrams with ASCII fallbacks, and implemented/degraded/specification-only matrix.
+Stages 2.2–5 are now opt-in. Existing extraction invocations, concurrency, lam-alef repair, TXT bytes, and report fields retain their defaults. Stages 3–5 and benchmarking are available in the Streamlit interface, and the same stages remain available from the CLI for automation. See [docs/PIPELINE.md](docs/PIPELINE.md) for the engineering walkthrough, configuration reference, nine Mermaid diagrams with ASCII fallbacks, and implemented/degraded/specification-only matrix.
 
 ftfy repairs common mojibake in extracted Unicode text, but it does not reconstruct arbitrary Arabic glyph mappings from embedded PDF font programs. Pages that fail the configured text-quality checks are sent to OCR. OCR uses the configured vision provider; the local PaddleOCR engine described in the separate README is not included.
 
@@ -411,7 +415,7 @@ Semantic rules repair article-digit confusions and apply explicit reviewed glyph
 
 ## Optional training stages
 
-Run from the repository root, using the venv. Every optional stage is disabled in config by default; a CLI flag selects it for that invocation, and the equivalent GUI tab runs it interactively. Multiple stage selectors in one CLI invocation are rejected. In the GUI, stages run one at a time from their own tabs.
+Run from the repository root, using the venv. Every optional stage is disabled in config by default; a CLI flag selects it for that invocation, and the equivalent GUI page runs it interactively. Multiple stage selectors in one CLI invocation are rejected. In the GUI, stages run one at a time from their own page.
 
     .\.venv\Scripts\python.exe cli.py --clean --rules-report data/rules-hits.json data/in/law.pdf
     .\.venv\Scripts\python.exe cli.py --synthesize --dry-run --max-samples 10 --manual-overrides data/overrides.json data/out/law-HASH.txt

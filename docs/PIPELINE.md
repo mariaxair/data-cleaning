@@ -109,7 +109,7 @@ their output roots differ from the new GUI defaults as documented above.
 
 ### Session controls in the GUI
 
-All operational runtime settings are exposed through existing Gradio tabs and collapsed panels.
+All operational runtime settings are exposed through existing Streamlit pages and collapsed panels.
 `METADATA_SEMANTIC_ENABLED` is **Use Chonkie semantic chunking**; `METADATA_EMBEDDING_MODEL` is an
 editable preset dropdown accepting `local://` sentence-transformers identifiers, other
 Chonkie-compatible model IDs, or a local directory. The default is the local embedder
@@ -515,8 +515,8 @@ Example commands:
 
 This guide describes the runnable implementation, including its limits. The source of truth is
 [Corpus_Processing_Pipline.md](../Corpus_Processing_Pipline.md). Run commands from the repository root.
-Python entry points are [cli.py](../cli.py) and the Gradio [app.py](../app.py), which exposes every
-pipeline stage and benchmark comparison in tabs.
+Python entry points are [cli.py](../cli.py) and the Streamlit [app.py](../app.py), which exposes every
+pipeline stage and benchmark comparison in pages.
 Configuration is exposed through [config.py](../config.py): its PipelineConfig inherits default-off
 training fields from [settings.py](../corpus_pipeline/settings.py).
 
@@ -1133,8 +1133,8 @@ Explicit --synthesize, --process-corpus, or --review wins over the environment's
 More than one selected stage is an error. Setting several stage-enabled booleans and providing no
 CLI selector is likewise an error. --clean separately enables semantic rules on extraction.
 Synthesis/governance/review functions do not gate themselves on their enable flag: explicitly calling
-the stage API is itself opt-in. Only the CLI uses those flags to select a command. The Gradio app
-runs a stage only when its tab button is pressed; environment stage selectors do not auto-run stages
+the stage API is itself opt-in. Only the CLI uses those flags to select a command. The Streamlit app
+runs a stage only when its page button is pressed; environment stage selectors do not auto-run stages
 there. The generation provider list is restricted to OpenAI-compatible providers because Synthesis
 and LLM Review share the text client.
 
