@@ -37,6 +37,9 @@ class TrainingSettings:
     synthesis_max_samples: int = field(default_factory=lambda: int(os.getenv("SYNTHESIS_MAX_SAMPLES", "10")))
     synthesis_max_attempts: int = field(default_factory=lambda: int(os.getenv("SYNTHESIS_MAX_ATTEMPTS", "2")))
     synthesis_max_tokens: int = field(default_factory=lambda: int(os.getenv("SYNTHESIS_MAX_TOKENS", "2048")))
+    synthesis_timeout_s: int = field(default_factory=lambda: int(os.getenv("SYNTHESIS_TIMEOUT_S", "300")))
+    synthesis_reasoning_effort: str = field(default_factory=lambda: os.getenv(
+        "SYNTHESIS_REASONING_EFFORT", "low").strip())
     synthesis_screening_mode: str = field(default_factory=lambda: os.getenv("SYNTHESIS_SCREENING_MODE", "legal"))
     topic_sample_chars: int = field(default_factory=lambda: int(os.getenv("TOPIC_SAMPLE_CHARS", "12000")))
     topic_max_calls: int = field(default_factory=lambda: int(os.getenv("TOPIC_MAX_CALLS", "100")))
@@ -139,7 +142,8 @@ class TrainingSettings:
         if self.article_group_size not in {2, 3, 4}:
             raise ValueError("ARTICLE_GROUP_SIZE must be 2, 3, or 4.")
         if min(self.synthesis_concurrency, self.synthesis_max_samples,
-               self.synthesis_max_attempts, self.synthesis_max_tokens, self.min_article_chars) < 1:
+               self.synthesis_max_attempts, self.synthesis_max_tokens, self.min_article_chars,
+               self.synthesis_timeout_s) < 1:
             raise ValueError("Synthesis limits, concurrency, and article size must be positive.")
         if self.review_max_attempts < 0:
             raise ValueError("REVIEW_MAX_ATTEMPTS cannot be negative.")

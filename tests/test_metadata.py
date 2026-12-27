@@ -385,7 +385,7 @@ def test_metadata_cli_and_gui_dry_run_offline(tmp_path, monkeypatch):
     output = tmp_path / "out"
     monkeypatch.setattr("sys.argv", ["cli.py", "--metadata", "--dry-run", "--stage-output", str(output), str(path)])
     assert cli.main() == 0
-    result = _run_metadata([str(path)], "", True, False, 5, str(output), "heiyu", "", "", "")
+    result = _run_metadata([str(path)], "", True, False, 5, str(output), "openai_compatible", "", "", "")
     assert result[0]["model_calls"] == 0 and "Dry run" in result[1]
     assert result[-1]
 

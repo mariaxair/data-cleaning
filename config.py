@@ -3,6 +3,7 @@
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from corpus_pipeline.settings import TrainingSettings, env_bool
@@ -27,49 +28,19 @@ class ProviderProfile:
 
 # Provider catalogue. Adding a provider means adding one entry here plus one
 # adapter module registered in corpus_pipeline/ocr/registry.py.
+# Loopback hosts ignore an API key, but the OpenAI-compatible client refuses an
+# empty one: a keyless endpoint on one of these hosts gets a placeholder instead
+# of a real secret (see effective_api_key).
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
 PROVIDER_PROFILES: dict[str, ProviderProfile] = {
-    "heiyu": ProviderProfile(
-        id="heiyu",
-        label="HeiyuCode (OpenAI-compatible)",
-        api_key_env="HEIYU_API_KEY",
-        base_url="https://www.heiyucode.com/v1",
-        model="gpt-6.1-sol",
-        notes="Gateway models: gpt-6.1-terra, gpt-6.1-sol, gpt-6-astra, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra.",
-    ),
-    "openai": ProviderProfile(
-        id="openai",
-        label="OpenAI",
-        api_key_env="OPENAI_API_KEY",
-        base_url="https://api.openai.com/v1",
-        model="gpt-4o-mini",
-    ),
-    "anthropic": ProviderProfile(
-        id="anthropic",
-        label="Anthropic",
-        api_key_env="ANTHROPIC_API_KEY",
-        model="claude-sonnet-4-5",
-        notes="Base URL defaults to https://api.anthropic.com.",
-    ),
-    "google": ProviderProfile(
-        id="google",
-        label="Google Gemini",
-        api_key_env="GOOGLE_API_KEY",
-        model="gemini-2.5-flash",
-        notes="Base URL defaults to https://generativelanguage.googleapis.com/v1beta.",
-    ),
-    "mistral": ProviderProfile(
-        id="mistral",
-        label="Mistral",
-        api_key_env="MISTRAL_API_KEY",
-        base_url="https://api.mistral.ai/v1",
-        model="pixtral-12b-2409",
-    ),
-    "azure": ProviderProfile(
-        id="azure",
-        label="Azure OpenAI",
-        api_key_env="AZURE_OPENAI_API_KEY",
-        requires_base_url=True,
-        notes="OCR_MODEL is the Azure deployment name; the resource URL is required.",
+    "basalt": ProviderProfile(
+        id="basalt",
+        label="Basalt (local OpenAI-compatible)",
+        api_key_env="BASALT_API_KEY",
+        base_url="http://127.0.0.1:8080/v1",
+        model="qwen4",
+        notes="Local Basalt runtime; keyless loopback endpoint (qwen4: text+image+video input).",
     ),
     "openai_compatible": ProviderProfile(
         id="openai_compatible",
@@ -79,7 +50,7 @@ PROVIDER_PROFILES: dict[str, ProviderProfile] = {
     ),
 }
 
-DEFAULT_PROVIDER = "heiyu"
+DEFAULT_PROVIDER = "basalt"
 
 
 def provider_profile(name: str) -> ProviderProfile:
@@ -211,11 +182,22 @@ class PipelineConfig(TrainingSettings):
         return profile.api_key_env if profile else "OCR_API_KEY"
 
     def effective_api_key(self) -> str:
-        """Resolve the key: session override, provider env, legacy env, config."""
+        """Resolve the key: session override, provider env, config value, placeholder."""
         if self.session_api_key_override and self.ocr_api_key.strip():
             return self.ocr_api_key.strip()
         provider_key = os.environ.get(self.api_key_env, "").strip()
         if provider_key:
             return provider_key
-        # Legacy single-key variable kept for existing scripts and tests.
-        return os.environ.get("OCR_API_KEY", self.ocr_api_key).strip()
+        if self.ocr_api_key.strip():
+            return self.ocr_api_key.strip()
+        # Keyless loopback endpoint (Basalt, any local OpenAI-compatible server):
+        # the placeholder is only used so the OpenAI-compatible client sends a
+        # non-empty Bearer token; the server ignores it. Never fabricate one for
+        # a remote base URL.
+        try:
+            host = urlparse(self.ocr_base_url or "").hostname
+        except ValueError:
+            host = None
+        if host in LOCAL_HOSTS:
+            return (self.ocr_provider or "").strip().lower() or "local"
+        return ""

@@ -35,7 +35,7 @@ EMBEDDING_PRESETS = [
 STAGE_ERRORS = (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError)
 
 # Only these providers expose an OpenAI-compatible text endpoint for stages 3 and 5.
-GENERATION_PROVIDER_IDS = {"openai", "heiyu", "mistral", "openai_compatible"}
+GENERATION_PROVIDER_IDS = {"basalt", "openai_compatible"}
 GENERATION_PROVIDERS = [choice for choice in provider_choices() if choice[1] in GENERATION_PROVIDER_IDS]
 GENERATION_DEFAULT = (
     DEFAULT_PROVIDER if DEFAULT_PROVIDER in GENERATION_PROVIDER_IDS
@@ -50,6 +50,8 @@ STAGE_SETTINGS = {
         ("ocr_timeout_s", "int", "Request timeout (seconds)"),
         ("ocr_max_retries", "nonnegative_int", "HTTP retry attempts"),
         ("ocr_retry_base_s", "float", "Initial retry delay (seconds)"),
+        ("synthesis_timeout_s", "int", "Text generation timeout (seconds)"),
+        ("synthesis_reasoning_effort", "text", "Reasoning effort hint (empty = server default)"),
     ],
     "benchmarks": [
         ("benchmark_dir", "path", "Benchmark history folder"),

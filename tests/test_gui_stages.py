@@ -57,7 +57,7 @@ def test_synthesis_tab_dry_run_selects_units(tmp_path: Path) -> None:
 
     summary, status, artifacts = _run_synthesis(
         [str(source)], "", str(overrides), 10, True, str(stage_output),
-        "heiyu", "", "https://example.invalid/v1", "text-model")
+        "openai_compatible", "", "https://example.invalid/v1", "text-model")
 
     assert summary["selected_units"] == 1
     assert summary["eligible_units"] == 1
@@ -88,7 +88,7 @@ def test_review_tab_runs_offline_on_governed_records(tmp_path: Path) -> None:
 
     summary, status, artifacts = _run_review(
         [str(sample)], "", False, str(stage_output),
-        "heiyu", "", "https://example.invalid/v1", "text-model")
+        "openai_compatible", "", "https://example.invalid/v1", "text-model")
 
     assert summary["manual"] == 1
     assert summary["repair_attempts"] == 0
@@ -104,7 +104,7 @@ def test_review_tab_reports_malformed_evidence_instead_of_crashing(tmp_path: Pat
 
     summary, status, artifacts = _run_review(
         [str(sample)], "", False, str(tmp_path / "training"),
-        "heiyu", "", "https://example.invalid/v1", "text-model")
+        "openai_compatible", "", "https://example.invalid/v1", "text-model")
 
     assert summary is None and artifacts == []
     assert status.startswith("Review failed:")
@@ -136,12 +136,12 @@ def test_extraction_stream_reports_live_activity(tmp_path: Path, monkeypatch) ->
                 "cleaned_text": "hello", "pages": [],
             }],
             "files_processed": 1, "files_skipped": 0, "files_failed": 0,
-            "pages_routed_to_ocr": 0, "total_characters": 5, "provider": "heiyu",
+            "pages_routed_to_ocr": 0, "total_characters": 5, "provider": "openai_compatible",
         }
 
     monkeypatch.setattr("app.process_batch", fake_process_batch)
     chunks = list(_run_stream(
-        [str(source)], "", "heiyu", "", "https://example.invalid/v1", "model", 1, 1, 1))
+        [str(source)], "", "openai_compatible", "", "https://example.invalid/v1", "model", 1, 1, 1))
 
     assert len(chunks) >= 2
     assert any("Reading fake.txt" in chunk[6] for chunk in chunks)
@@ -191,7 +191,7 @@ def test_metadata_gui_passes_chonkie_settings_to_the_run(tmp_path: Path, monkeyp
     monkeypatch.setattr("corpus_pipeline.settings.load_json", lambda _: {"fields": []})
     result = _run_metadata(
         [str(source)], "", False, False, 5, str(tmp_path / "training"),
-        "heiyu", "", "", "", True, "ollama://qllama/bge-m3")
+        "openai_compatible", "", "", "", True, "ollama://qllama/bge-m3")
 
     assert captured == {"enabled": True, "embedding": "ollama://qllama/bge-m3", "dry_run": False}
     assert "Chonkie: 1 documents" in result[1]
@@ -215,7 +215,7 @@ def test_metadata_gui_passes_neural_selection_and_parameters(tmp_path: Path, mon
     monkeypatch.setattr("corpus_pipeline.settings.load_json", lambda _: {"fields": []})
     result = _run_metadata(
         [str(source)], "", False, False, 5, str(tmp_path / "training"),
-        "heiyu", "", "", "", "neural", "",
+        "openai_compatible", "", "", "", "neural", "",
         "custom/neural-model", "cuda:0", 24, *_settings("metadata"))
 
     assert result[0] is not None
@@ -235,7 +235,7 @@ def test_benchmark_tab_reads_history_from_extraction(tmp_path: Path) -> None:
         cache_db=tmp_path / "cache.sqlite3",
         benchmark_dir=benchmark_dir,
         benchmark_reference_dir=reference_dir,
-        ocr_provider="openai",
+        ocr_provider="openai_compatible",
         ocr_model="model-a",
     )
     process_batch([source], config)
@@ -244,7 +244,7 @@ def test_benchmark_tab_reads_history_from_extraction(tmp_path: Path) -> None:
         str(benchmark_dir), str(reference_dir))
 
     assert len(rows) == 1
-    assert rows[0][0] == "openai" and rows[0][1] == "model-a"
+    assert rows[0][0] == "openai_compatible" and rows[0][1] == "model-a"
     assert rows[0][10] == 0.0  # mean CER against an identical reference
     assert "1 saved document rows" in status
     assert "model-a" in leader and "0.0000" in leader
@@ -335,7 +335,7 @@ def test_review_and_governance_use_the_same_dialect_controls(tmp_path, monkeypat
     shared = _settings("governance", dialect_backend="marbert", dialect_model_path="local/model",
                        dialect_validated=True, language_mixing_threshold=0.15)
     _run_governance([str(sample)], "", str(tmp_path), *shared)
-    _run_review([str(sample)], "", False, str(tmp_path), "heiyu", "", "", "", *(
+    _run_review([str(sample)], "", False, str(tmp_path), "openai_compatible", "", "", "", *(
         _settings("review", synthesis_max_tokens=512) + shared + _settings("generation", ocr_timeout_s=30)))
     assert len(captured) == 2
     for config in captured:
@@ -358,7 +358,7 @@ def test_metadata_ui_custom_embedding_and_transport_apply_only_to_this_run(tmp_p
     monkeypatch.setattr(runner, "discover_metadata", fake)
     advanced = _settings("metadata") + _settings("generation", ocr_timeout_s=9, ocr_max_retries=0)
     for enabled, model in ((True, "C:/local multilingual model"), (False, "")):
-        result = _run_metadata([str(source)], "", True, False, 7, str(tmp_path / "out"), "heiyu", "", "", "",
+        result = _run_metadata([str(source)], "", True, False, 7, str(tmp_path / "out"), "openai_compatible", "", "", "",
                                enabled, model, *advanced)
         assert result[0] is not None
     assert captured[0].metadata_semantic_enabled and captured[0].metadata_embedding_model == "C:/local multilingual model"
@@ -377,7 +377,7 @@ def test_synthesis_ui_passes_limits_and_transport_to_run(tmp_path, monkeypatch):
         return {"selected_units": 1, "eligible_units": 1}
 
     monkeypatch.setattr(runner, "synthesize", fake)
-    result = _run_synthesis([str(source)], "", "", 3, True, str(tmp_path / "out"), "heiyu", "", "", "fake-text",
+    result = _run_synthesis([str(source)], "", "", 3, True, str(tmp_path / "out"), "openai_compatible", "", "", "fake-text",
                             "automatic", True, 17, *(_settings("synthesis", synthesis_metadata_enabled=True,
                                                                article_group_size=4) + _settings("generation", ocr_timeout_s=18)))
     assert result[0] is not None
@@ -401,13 +401,13 @@ def test_extraction_ui_force_preflight_and_cleaning_report(tmp_path, monkeypatch
                  "signals": {"extracted_characters": 4, "valid_character_ratio": 1, "full_page_image_ratio": 0},
                  "warnings": [], "ocr_failed": False, "cleaning_hits": {"html": 2}}]}],
                 "files_processed": 1, "files_skipped": 0, "files_failed": 0,
-                "pages_routed_to_ocr": 0, "total_characters": 4, "provider": "heiyu"}
+                "pages_routed_to_ocr": 0, "total_characters": 4, "provider": "openai_compatible"}
 
     monkeypatch.setattr("app.create_adapter", lambda _: FakeOCR())
     monkeypatch.setattr("app.process_batch", fake)
     settings = _settings("extract", output_dir=str(tmp_path / "out"), semantic_rules_enabled=True,
                          page_marker_template="Page {page}\n") + _settings("benchmarks", benchmark_dir=str(tmp_path / "metrics"))
-    result = _run([str(source)], "", "heiyu", "", "", "model", 2, 3, 1, None, True, True, True, *settings)
+    result = _run([str(source)], "", "openai_compatible", "", "", "model", 2, 3, 1, None, True, True, True, *settings)
     assert calls[0] == "preflight"
     config, kwargs = calls[1]
     assert kwargs["force"] and config.semantic_rules_enabled and config.page_marker_template == "Page {page}\n"
@@ -425,13 +425,13 @@ def test_metadata_evaluation_handles_missing_precision_without_crash(tmp_path, m
 
 def test_cleared_generation_model_overrides_env_default(monkeypatch):
     monkeypatch.setenv("SYNTHESIS_MODEL", "ENV_MODEL")
-    config = _runtime_config("heiyu", "", "", "", synthesis_model="")
+    config = _runtime_config("openai_compatible", "", "", "", synthesis_model="")
     assert config.synthesis_model == ""
 
 
 def test_cleared_optional_override_path_really_disables_env_override(monkeypatch):
     monkeypatch.setenv("MANUAL_OVERRIDES_PATH", "missing-overrides.json")
-    config = _runtime_config("heiyu", "", "", "", manual_overrides="")
+    config = _runtime_config("openai_compatible", "", "", "", manual_overrides="")
     assert config.manual_overrides_path is None
 
 
@@ -484,7 +484,7 @@ def test_quality_evaluation_gui_callbacks_use_separate_reports(tmp_path, monkeyp
 
     monkeypatch.setattr(benchmark, "evaluate_qa_quality", fake_evaluator)
     report, status, artifacts = _run_llm_quality_evaluation(
-        "qa", str(source), str(tmp_path / "out"), "openai", "", "", "judge-model", 0)
+        "qa", str(source), str(tmp_path / "out"), "openai_compatible", "", "", "judge-model", 0)
     assert report["judge_calls"] == 0 and "Evaluation complete" in status
     assert captured[0][1] == tmp_path / "out/evaluation/qa-quality.json"
     assert captured[0][2]["judge_model"] == "judge-model" and captured[0][2]["max_calls"] == 0
@@ -522,7 +522,7 @@ def test_chunk_evaluation_gui_emits_derived_referrals_without_replacing_raw(tmp_
 
     monkeypatch.setattr(benchmark, "evaluate_chunk_quality", fake_evaluator)
     report, status, artifacts = _run_llm_quality_evaluation(
-        "chunks", str(source), str(tmp_path / "out"), "openai", "", "", "judge-model", 2)
+        "chunks", str(source), str(tmp_path / "out"), "openai_compatible", "", "", "judge-model", 2)
     referred_path = tmp_path / "out/synthesis/chunking/chunks-referred.jsonl"
     assert report["referred_chunks"]["chunks_with_referrals"] == 1
     assert artifacts == [str(tmp_path / "out/synthesis/chunking/evaluation.json"), str(referred_path)]
@@ -542,7 +542,7 @@ def test_metadata_gui_cleared_embedding_does_not_reuse_env(tmp_path, monkeypatch
         return {"processed": 1, "model_calls": 0, "review_cases": 0}
 
     monkeypatch.setattr(runner, "discover_metadata", fake)
-    result = _run_metadata([str(source)], "", True, False, 1, str(tmp_path), "heiyu", "", "", "", True, None)
+    result = _run_metadata([str(source)], "", True, False, 1, str(tmp_path), "openai_compatible", "", "", "", True, None)
     assert result[0] is not None and captured == [""]
 
 
@@ -558,7 +558,7 @@ def test_ocr_and_cleaning_gui_are_separate_and_resume(tmp_path):
     source.write_text("word word<br>next", encoding="utf-8")
     root = tmp_path / "data"
     ocr_settings = _settings("ocr", cache_db=str(root / "pipeline.sqlite3"), benchmark_enabled=False)
-    final = list(_run_ocr_stream([str(source)], "", "openai", "", "", "fake", 1, 1, 1,
+    final = list(_run_ocr_stream([str(source)], "", "openai_compatible", "", "", "fake", 1, 1, 1,
                                  False, False, str(root), False,
                                  *(ocr_settings + _settings("benchmarks"))))[-1]
     raw = next((root / "ocr").glob("*.txt"))
@@ -584,11 +584,11 @@ def test_ocr_gui_force_ocr_checkbox_reaches_pipeline(tmp_path, monkeypatch):
     def fake_batch(paths, config, **kwargs):
         captured.update(kwargs)
         return {"results": [], "files_processed": 0, "files_skipped": 0, "files_failed": 0,
-                "pages_routed_to_ocr": 0, "total_characters": 0, "provider": "openai"}
+                "pages_routed_to_ocr": 0, "total_characters": 0, "provider": "openai_compatible"}
 
     monkeypatch.setattr("app.process_batch", fake_batch)
     settings = _settings("ocr", benchmark_enabled=False) + _settings("benchmarks")
-    updates = list(_run_ocr_stream([str(source)], "", "openai", "", "", "fake", 1, 1, 1,
+    updates = list(_run_ocr_stream([str(source)], "", "openai_compatible", "", "", "fake", 1, 1, 1,
                                    False, False, str(tmp_path), True, *settings))
     assert captured["apply_cleaning"] is False and captured["force_ocr"] is True
     assert "0 processed" in updates[-1][3]
@@ -600,7 +600,7 @@ def test_metadata_gui_exports_exact_chunks_under_synthesis(tmp_path):
     source = _cleaned_source(tmp_path / "law.txt")
     root = tmp_path / "data"
     result = _run_synthesis_metadata([str(source)], "", False, False, 1, str(root),
-                                      "openai", "", "", "", False, "")
+                                      "openai_compatible", "", "", "", False, "")
     assert result[0] is not None, result[1]
     assert (root / "synthesis/metadata/documents.jsonl").is_file()
     chunks = read_jsonl(root / "synthesis/chunking/chunks.jsonl")
@@ -629,7 +629,7 @@ def test_saved_chunk_agents_dry_run_needs_no_key(tmp_path, monkeypatch):
     source = tmp_path / "chunks.jsonl"
     write_jsonl(source, [{"text": "substantive text " * 5, "source": "example.txt"}])
     result = _run_synthesis_agents([str(source)], "", 2, True, str(tmp_path / "data"),
-                                    "openai", "", "", "", False)
+                                    "openai_compatible", "", "", "", False)
     assert result[0]["selected_units"] == 1 and "no model calls" in result[1]
 
 
@@ -672,7 +672,7 @@ def test_chunking_gui_never_enables_metadata_network_calls(tmp_path, monkeypatch
         captured["use_model"] = args[3]
         return ({}, "done", [], [], [])
     monkeypatch.setattr("app._run_synthesis_metadata", fake)
-    _run_synthesis_chunking(None, "", False, 10, str(tmp_path), "openai", "", "", "", False, "")
+    _run_synthesis_chunking(None, "", False, 10, str(tmp_path), "openai_compatible", "", "", "", False, "")
     assert captured["use_model"] is False
 
 
@@ -705,7 +705,7 @@ def test_chunk_repair_gui_forwards_limits_budget_and_has_explicit_agent_selectio
                                        "evaluation": str(output / "evaluation-repaired.json")}}}
     monkeypatch.setattr(benchmark, "evaluate_chunks", evaluate)
     report, status, paths = _run_llm_quality_evaluation(
-        "chunks", str(source), str(tmp_path / "out"), "openai", "", "", "judge", 0, True, 8, 1234, 567)
+        "chunks", str(source), str(tmp_path / "out"), "openai_compatible", "", "", "judge", 0, True, 8, 1234, 567)
     assert report and "Repair accepted 0" in status and len(paths) == 5
     assert captured["repair_enabled"] and captured["repair_max_calls"] == 8
     assert captured["max_chunk_chars"] == 1234 and captured["max_chunk_tokens"] == 567
@@ -727,7 +727,7 @@ def test_chunk_repair_gui_withholds_provider_errors(tmp_path, monkeypatch):
         raise RuntimeError("opaque-private-key")
     monkeypatch.setattr(benchmark, "evaluate_chunks", fail)
     _, status, outputs = _run_llm_quality_evaluation(
-        "chunks", str(source), str(tmp_path), "openai", "opaque-private-key", "", "judge", 0, True)
+        "chunks", str(source), str(tmp_path), "openai_compatible", "opaque-private-key", "", "judge", 0, True)
     assert "opaque-private-key" not in status and outputs == []
 
 
@@ -755,7 +755,7 @@ def test_synthesis_chunking_callback_passes_legal_override(tmp_path, monkeypatch
     from app import _run_metadata
     source = tmp_path / "source.txt"
     source.write_text("Generic text", encoding="utf-8")
-    _run_metadata([str(source)], "", True, False, 5, str(tmp_path / "out"), "heiyu", "", "", "",
+    _run_metadata([str(source)], "", True, False, 5, str(tmp_path / "out"), "openai_compatible", "", "", "",
                   "semantic", "ollama://qllama/bge-m3", "neural-model", "cpu", 10,
                   *_settings("metadata"), chunker_on_legal=True)
     assert captured["chunk_legal"] is True

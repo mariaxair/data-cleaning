@@ -3,25 +3,15 @@
 from collections.abc import Callable
 
 from config import PROVIDER_PROFILES, PipelineConfig
-from .anthropic import AnthropicAdapter
-from .azure import AzureAdapter
+from .basalt import BasaltAdapter
 from .base import OCRAdapter
-from .google import GoogleAdapter
-from .heiyu import HeiyuAdapter
-from .mistral import MistralAdapter
-from .openai import OpenAIAdapter
 from .openai_compatible import OpenAICompatibleAdapter
 
 AdapterFactory = Callable[[PipelineConfig], OCRAdapter]
 
 _REGISTRY: dict[str, AdapterFactory] = {
-    "heiyu": HeiyuAdapter,
-    "openai": OpenAIAdapter,
+    "basalt": BasaltAdapter,
     "openai_compatible": OpenAICompatibleAdapter,
-    "anthropic": AnthropicAdapter,
-    "google": GoogleAdapter,
-    "mistral": MistralAdapter,
-    "azure": AzureAdapter,
 }
 
 

@@ -166,7 +166,7 @@ def test_batch_appends_history_and_groups_comparison(tmp_path: Path) -> None:
     for model in ("model-a", "model-b"):
         config = _config(
             tmp_path / model,
-            ocr_provider="openai",
+            ocr_provider="openai_compatible",
             ocr_model=model,
             benchmark_dir=tmp_path / "benchmarks",
             benchmark_reference_dir=reference_dir,
@@ -205,7 +205,7 @@ def test_scanned_pdf_records_latency_confidence_and_cache_hits(tmp_path: Path) -
             return OCRResult("page text", 0.9, "mock")
 
     config = _config(
-        tmp_path, render_dpi=72, ocr_provider="openai", ocr_model="mock-model",
+        tmp_path, render_dpi=72, ocr_provider="openai_compatible", ocr_model="mock-model",
         page_concurrency=2, ocr_concurrency=2,
     )
     first = process_file(pdf, config, ocr_adapter=FakeOCR())
