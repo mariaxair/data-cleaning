@@ -25,7 +25,7 @@ REFERENCE_DIR_DEFAULT = str(_DEFAULTS.benchmark_reference_dir)
 MANUAL_OVERRIDES_DEFAULT = str(_DEFAULTS.manual_overrides_path or "")
 LIVE_LOG_LINES = 400
 EMBEDDING_PRESETS = [
-    "ollama://qllama/bge-m3",
+    "local://Qwen/Qwen3-Embedding-8B",
     "minishlab/potion-base-8M",
     "minishlab/potion-multilingual-128M",
 ]
@@ -52,6 +52,24 @@ STAGE_SETTINGS = {
         ("ocr_retry_base_s", "float", "Initial retry delay (seconds)"),
         ("synthesis_timeout_s", "int", "Text generation timeout (seconds)"),
         ("synthesis_reasoning_effort", "text", "Reasoning effort hint (empty = server default)"),
+    ],
+    "chunking": [
+        ("chunk_min_tokens", "int", "Minimum chunk tokens"),
+        ("chunk_max_tokens", "int", "Maximum chunk tokens"),
+        ("chunk_semantic", "bool", "Semantic boundaries (local embedder)"),
+        ("chunk_similarity_threshold", "float", "Valley threshold (shared default)"),
+        ("chunk_similarity_threshold_ar", "float", "Valley threshold (Arabic)"),
+        ("chunk_similarity_threshold_fr", "float", "Valley threshold (French)"),
+        ("chunk_similarity_threshold_en", "float", "Valley threshold (English)"),
+        ("chunk_contextualize", "bool", "Contextualize chunks (local generation model)"),
+        ("chunk_concurrency", "int", "File concurrency"),
+        ("chunk_judge_batch_size", "int", "Judge batch size"),
+        ("chunk_judge_sample_size", "int", "Judge sample size (0 = every chunk)"),
+        ("local_embedding_model", "text", "Local embedding model"),
+        ("local_embedding_style", "text", "Embedding prefix style (auto/e5/qwen3)"),
+        ("embedding_dimensions", "int", "Embedding dimensions (MRL target)"),
+        ("embedding_device", "text", "Embedding device (auto/cuda/cpu)"),
+        ("embedding_batch_size", "int", "Embedding batch size"),
     ],
     "benchmarks": [
         ("benchmark_dir", "path", "Benchmark history folder"),
@@ -1185,7 +1203,7 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                                                         ([_DEFAULTS.metadata_embedding_model] if _DEFAULTS.metadata_embedding_model else []))),
                             value=_DEFAULTS.metadata_embedding_model or None, label="Embedding model",
                             allow_custom_value=True, visible=_DEFAULTS.metadata_chunker == "semantic",
-                            info="The ollama:// preset uses a local Ollama server (OLLAMA_HOST, default localhost:11434); install qllama/bge-m3 first. Other Chonkie-compatible IDs and local paths are also accepted.")
+                            info="The local:// preset loads Qwen3-Embedding-8B through sentence-transformers (requirements-embedding.txt, HF cache; LOCAL_EMBEDDING_* tune style/device/dimensions). Other Chonkie-compatible IDs and local paths are also accepted.")
                         meta_neural_model = gr.Dropdown(
                             label="Neural model (supported by Chonkie 1.7.0)",
                             choices=list(NEURAL_SUPPORTED_MODELS),

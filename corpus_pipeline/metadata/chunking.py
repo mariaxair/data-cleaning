@@ -8,6 +8,7 @@ from config import PipelineConfig
 from .legal import pages_for
 
 CHONKIE_VERSION = "1.7.0"
+LOCAL_EMBEDDING_SCHEME = "local://"
 NEURAL_SUPPORTED_MODELS = (
     "mirth/chonky_distilbert_base_uncased_1",
     "mirth/chonky_modernbert_base_1",
@@ -15,12 +16,15 @@ NEURAL_SUPPORTED_MODELS = (
 )
 
 
-def _resolve_embedding_model(identifier: str):
-    """Resolve ``ollama://`` identifiers locally; leave other IDs to Chonkie."""
+def _resolve_embedding_model(identifier: str, config: PipelineConfig | None = None):
+    """Resolve ``local://`` identifiers through the local embedder; leave other IDs to Chonkie."""
     identifier = identifier.strip()
-    if identifier.startswith("ollama://"):
-        from .ollama_embeddings import OllamaEmbeddings
-        return OllamaEmbeddings(model=identifier[len("ollama://"):])
+    if identifier.startswith(LOCAL_EMBEDDING_SCHEME):
+        from ..chunking.embedder import chonkie_embeddings, make_embedder
+        model_name = identifier[len(LOCAL_EMBEDDING_SCHEME):].strip()
+        if not model_name:
+            raise ValueError("A local:// embedding identifier must name a sentence-transformers model.")
+        return chonkie_embeddings(make_embedder(config or PipelineConfig(), model_name=model_name))
     return identifier
 
 
@@ -33,7 +37,7 @@ def _semantic(config: PipelineConfig):
     from chonkie import SemanticChunker
     # 1.7.0 retains these public arguments and Chunk's character-index fields.
     return SemanticChunker(
-        embedding_model=_resolve_embedding_model(config.metadata_embedding_model),
+        embedding_model=_resolve_embedding_model(config.metadata_embedding_model, config),
         threshold=config.metadata_semantic_threshold,
         chunk_size=config.metadata_chunk_tokens, similarity_window=config.metadata_similarity_window,
         skip_window=0, delim=config.metadata_delimiters, include_delim=config.metadata_include_delim)

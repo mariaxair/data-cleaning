@@ -456,7 +456,7 @@ def test_gradio_events_share_controls_and_do_not_duplicate_session_fields():
     metadata = callbacks["_run_synthesis_metadata"].inputs
     embedding = next(c for c in metadata if c.label == "Embedding model")
     assert embedding.allow_custom_value
-    assert embedding.value == "ollama://qllama/bge-m3"
+    assert embedding.value == "local://Qwen/Qwen3-Embedding-8B"
     chunker = next(c for c in metadata if c.label == "Chunker")
     assert isinstance(chunker, gr.Dropdown)
     assert {"recursive", "semantic", "neural"} <= {value for _, value in chunker.choices}

@@ -507,62 +507,25 @@ def test_chonkie_pinned_constructor_and_delimiter_policy(monkeypatch):
         module._semantic(config)
 
 
-def test_semantic_embedding_default_is_local_ollama():
-    assert PipelineConfig().metadata_embedding_model == "ollama://qllama/bge-m3"
+def test_semantic_embedding_default_is_local_qwen3():
+    assert PipelineConfig().metadata_embedding_model == "local://Qwen/Qwen3-Embedding-8B"
 
 
-def test_ollama_embedding_scheme_builds_local_adapter(monkeypatch):
+def test_local_embedding_scheme_builds_chonkie_adapter(monkeypatch):
     import sys
     import corpus_pipeline.metadata.chunking as module
-    import corpus_pipeline.metadata.ollama_embeddings as adapter
+    import corpus_pipeline.chunking.embedder as embedder_module
     seen = {}
     def constructor(**kwargs):
         seen.update(kwargs)
         return object()
 
     sentinel = object()
-    monkeypatch.setattr(adapter, "OllamaEmbeddings", lambda model: sentinel)
+    monkeypatch.setattr(embedder_module, "chonkie_embeddings", lambda model: sentinel)
     monkeypatch.setitem(sys.modules, "chonkie", SimpleNamespace(SemanticChunker=constructor))
     monkeypatch.setattr(module, "version", lambda _: "1.7.0")
-    module._semantic(PipelineConfig(metadata_embedding_model="ollama://qllama/bge-m3"))
+    module._semantic(PipelineConfig(metadata_embedding_model="local://Qwen/Qwen3-Embedding-8B"))
     assert seen["embedding_model"] is sentinel
-
-
-def test_ollama_embeddings_batch_dimension_and_approximate_tokenizer(monkeypatch):
-    from corpus_pipeline.metadata import ollama_embeddings as adapter
-    calls = []
-
-    class Response:
-        def __init__(self, payload):
-            self.payload = payload
-            self.status_code = 200
-
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return self.payload
-
-    def post(url, json, timeout):
-        calls.append((url, json, timeout))
-        if url.endswith("/api/show"):
-            return Response({"model_info": {"bert.embedding_length": 4}})
-        return Response({"embeddings": [[float(index), 0.0, 0.0, 1.0] for index in range(len(json["input"]))]})
-
-    monkeypatch.setattr(adapter.requests, "post", post)
-    embedder = adapter.OllamaEmbeddings("qllama/bge-m3", host="127.0.0.1:11434", batch_size=1)
-    vectors = embedder.embed_batch(["first", "second"])
-    assert [vector.tolist() for vector in vectors] == [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]
-    assert embedder.dimension == 4
-    assert [call[1]["input"] for call in calls if call[0].endswith("/api/embed")] == [["first"], ["second"]]
-    assert all(call[0].startswith("http://127.0.0.1:11434") for call in calls)
-    tokenizer = embedder.get_tokenizer()
-    assert tokenizer.count_tokens_batch(["hello world", "مرحبا بالعالم"])[0] >= 2
-    assert tokenizer.decode(tokenizer.encode("نص عربي")) == "نص عربي"
-
-    uncalled = adapter.OllamaEmbeddings("qllama/bge-m3", host="http://localhost:11434")
-    assert uncalled.dimension == 4
-    assert calls[-1][0].endswith("/api/show")
 
 
 @pytest.mark.parametrize("include_delim", ["prev", "next"])

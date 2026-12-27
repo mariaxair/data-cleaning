@@ -1,0 +1,11 @@
+# Optional: local sentence-transformer embedder for semantic chunking
+# (Qwen/Qwen3-Embedding-8B, MRL-truncated to 4096 dims, prefix-free).
+#
+# Windows CPU wheels first:
+#   .venv/Scripts/python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   .venv/Scripts/python.exe -m pip install -r requirements-embedding.txt
+#
+# Weights live in the HF cache (never downloaded during tests); pull once:
+#   .venv/Scripts/python.exe -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('Qwen/Qwen3-Embedding-8B')"
+sentence-transformers>=6,<7
+torch>=2.7
