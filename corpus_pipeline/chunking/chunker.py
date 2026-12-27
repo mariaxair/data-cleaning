@@ -237,9 +237,13 @@ def chunk_document_with_report(text: str, source_name: str, *, config: PipelineC
 
     # Merge undersized chunks forward into the previous one; the merged span is
     # re-sliced from the source so text[offset_start:offset_end] stays exact.
+    # The condition watches the accumulated previous chunk, not the incoming
+    # one: the integrity planner bounds spans in UTF-8 bytes while tokens are
+    # counted at ~4 chars/token, so Arabic spans can each fall under min_tokens
+    # and merging must continue until the previous chunk reaches the floor.
     merged: list[Chunk] = []
     for chunk in chunks:
-        if merged and chunk.tokens < min_tokens:
+        if merged and merged[-1].tokens < min_tokens:
             previous = merged[-1]
             previous.offset_end = chunk.offset_end
             previous.text = text[previous.offset_start:previous.offset_end]

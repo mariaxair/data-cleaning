@@ -187,6 +187,21 @@ def test_chunk_document_offsets_and_headers_are_exact(tmp_path) -> None:
     assert chunk.segmentation == "integrity"
 
 
+def test_arabic_heavy_document_survives_the_byte_budget(tmp_path) -> None:
+    # The integrity planner bounds spans in UTF-8 bytes; the merger counts
+    # estimate_tokens (4 chars/token). Arabic costs two bytes per character,
+    # so a 600-byte budget tiles into ~75-token spans — every one under
+    # min_tokens=200. Forward merging must keep absorbing while the previous
+    # chunk is undersized, never collapse the document into a single chunk.
+    sentence = "تقول المادة إن القرار يطبق على جميع موظفي الدولة دون تمييز ."
+    text = sentence * 150
+    chunks = chunk_document(text, "ar.md", config=make_config(tmp_path),
+                            min_tokens=200, max_tokens=600, semantic=False)
+    assert len(chunks) > 5
+    assert "".join(chunk.text for chunk in chunks) == text
+    assert all(200 <= chunk.tokens <= 600 for chunk in chunks)
+
+
 def test_extract_title_and_date_fallbacks() -> None:
     assert extract_title("texte sans titre", "mon-fichier.txt") == "mon-fichier"
     assert extract_date("aucune date ici") == ""
