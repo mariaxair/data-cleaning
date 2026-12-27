@@ -56,7 +56,7 @@ def chunk_paths(paths: list[Path], config: PipelineConfig, *, embedder=None,
     for path in paths:
         text = path.read_text(encoding="utf-8-sig")
         chunks, report = chunk_document_with_report(
-            text, path.name, min_tokens=config.chunk_min_tokens,
+            text, str(path), min_tokens=config.chunk_min_tokens,
             max_tokens=config.chunk_max_tokens, embedder=embedder,
             semantic=semantic, thresholds=thresholds, segmenter=segmenter)
         if embedder_policy is None and report.embedder is not None:
