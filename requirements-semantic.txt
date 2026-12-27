@@ -1,7 +1,8 @@
-# Optional Chonkie semantic or neural metadata chunking. No runtime auto-installation.
-# v1.7.0 public API checked; native dependencies must support the active Python.
-# Semantic mode resolves local:// identifiers through the sentence-transformers
-# embedder (requirements-embedding.txt); no API key needed.
+# Optional Chonkie semantic metadata chunking (the canonical plan's proposals);
+# the deprecated neural alias only ever falls back to the integrity planner.
+# No runtime auto-installation. v1.7.0 public API checked; native dependencies
+# must support the active Python. Semantic mode resolves local:// identifiers
+# through the sentence-transformers embedder (requirements-embedding.txt);
+# no API key needed.
 -r requirements.txt
 chonkie[semantic,neural]==1.7.0
-accelerate>=0.26,<2

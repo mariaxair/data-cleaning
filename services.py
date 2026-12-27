@@ -59,16 +59,11 @@ STAGE_SETTINGS = {
     "chunking": [
         ("chunk_min_tokens", "int", "Minimum chunk tokens"),
         ("chunk_max_tokens", "int", "Maximum chunk tokens"),
-        ("chunk_semantic", "bool", "Semantic boundaries (local embedder)"),
-        ("chunk_similarity_threshold", "float", "Valley threshold (shared default)"),
-        ("chunk_similarity_threshold_ar", "float", "Valley threshold (Arabic)"),
-        ("chunk_similarity_threshold_fr", "float", "Valley threshold (French)"),
-        ("chunk_similarity_threshold_en", "float", "Valley threshold (English)"),
+        ("chunk_semantic", "bool", "Semantic boundaries (canonical Chonkie plan)"),
         ("chunk_contextualize", "bool", "Contextualize chunks (local generation model)"),
         ("chunk_concurrency", "int", "File concurrency"),
         ("chunk_judge_batch_size", "int", "Judge batch size"),
         ("chunk_judge_sample_size", "int", "Judge sample size (0 = every chunk)"),
-        ("sentence_segmenter_model", "text", "Sentence segmenter model (empty = deterministic)"),
         ("local_embedding_model", "text", "Local embedding model"),
         ("local_embedding_style", "text", "Embedding prefix style (auto/e5/qwen3)"),
         ("embedding_dimensions", "int", "Embedding dimensions (MRL target)"),
@@ -718,12 +713,6 @@ def _run_metadata(files: Any, folder: str, dry_run: bool, use_model: bool,
         if isinstance(semantic_enabled, str):
             config.metadata_chunker = semantic_enabled
             config.metadata_semantic_enabled = config.metadata_chunker == "semantic"
-            if len(advanced_settings) < 3:
-                raise ValueError("Chunker-specific settings are incomplete.")
-            config.metadata_neural_model = str(advanced_settings[0] or "").strip()
-            config.metadata_neural_device = str(advanced_settings[1] or "").strip()
-            config.metadata_neural_min_chars = int(advanced_settings[2])
-            advanced_settings = advanced_settings[3:]
         elif semantic_enabled is not None:
             config.metadata_semantic_enabled = bool(semantic_enabled)
             config.metadata_chunker = "semantic" if semantic_enabled else "recursive"
@@ -1064,10 +1053,11 @@ def _run_chunk(files, folder, stage_output, provider, key, base_url, synthesis_m
 
 
 def _run_synthesis_chunking(files, folder, dry_run, max_calls, root, provider, key,
-                            base_url, model, semantic, embedding, *settings):
+                            base_url, model, semantic, embedding, chunk_legal=False, *settings):
     """Share the metadata preparer, with all metadata API calls explicitly disabled."""
     return _run_synthesis_metadata(files, folder, dry_run, False, max_calls, root, provider, key,
-                                   base_url, model, semantic, embedding, *settings)
+                                   base_url, model, semantic, embedding,
+                                   chunk_legal=chunk_legal, *settings)
 
 
 UPLOAD_DIR = Path(tempfile.gettempdir()) / "corpus-ui-uploads"

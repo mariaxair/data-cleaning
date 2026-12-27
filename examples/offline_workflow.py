@@ -63,7 +63,7 @@ def run(root: Path = Path("data/demo")) -> dict:
         output_dir=root / "text", cache_db=root / "cache.sqlite3", stage_output_dir=root / "training",
         min_article_chars=20, semantic_rules_enabled=True,
         synthesis_enabled=False, corpus_processing_enabled=False, review_enabled=False,
-        review_llm_enabled=False, sentence_segmenter_model="")
+        review_llm_enabled=False)
     cleaned = process_file(source, config, ocr_adapter=object())
     overrides = root / "overrides.json"
     write_json(overrides, {Path(cleaned["output_path"]).name: {"tier": "statutory_law"}})
@@ -75,7 +75,7 @@ def run(root: Path = Path("data/demo")) -> dict:
     review = review_corpus(read_jsonl(config.stage_output_dir / "governance/pass.jsonl"),
                            config, classifier=DemoClassifier(), reviewer=DemoReviewer())
     # Chunking stage: deterministic structural chunking of the cleaned text
-    # (no embedder, no SaT model, no model calls), then the fake judge and
+    # (no embedder, no model calls), then the fake judge and
     # the Qdrant export contract.
     chunked = chunk_paths([Path(cleaned["output_path"])], config,
                           semantic=False, contextualize=False)

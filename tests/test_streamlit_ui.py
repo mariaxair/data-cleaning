@@ -272,7 +272,7 @@ def test_prepare_page_has_three_rubriques_and_no_dry_run_toggle() -> None:
     widget_keys = {widget.key for widget in
                    list(at.text_input) + list(at.checkbox) + list(at.number_input)
                    + list(at.selectbox)}
-    assert {"prep_chunker", "prep_chunk_legal", "chunk7_semantic"} <= widget_keys
+    assert {"prep_chunker", "prep_chunk_legal", "chunk7_contextualize"} <= widget_keys
     assert {"prep_meta_model", "prep_live_metadata", "prep_max_calls"} <= widget_keys
     assert {"prep_artifact", "prep_max_samples"} <= widget_keys
     assert len([t for t in at.text_input if t.key == "gen_model"]) == 1
@@ -378,8 +378,6 @@ def test_prep_defaults_match_pipeline_config() -> None:
 
     assert at.session_state["prep_chunker"] == _DEFAULTS.metadata_chunker
     assert at.session_state["prep_embedding"] == _DEFAULTS.metadata_embedding_model
-    assert at.session_state["prep_neural_device"] == _DEFAULTS.metadata_neural_device
-    assert at.session_state["prep_neural_min_chars"] == _DEFAULTS.metadata_neural_min_chars
     assert at.session_state["prep_chunk_legal"] == _DEFAULTS.metadata_chunk_legal_documents
 
 
@@ -390,8 +388,7 @@ def test_prepare_page_offers_stage7_chunking_with_config_defaults() -> None:
     _run(at)
 
     labels = {b.label for b in at.button}
-    assert "Lancer le découpage" in labels
-    assert at.session_state["chunk7_semantic"] == bool(_DEFAULTS.chunk_semantic)
+    assert "Découper, contextualiser et exporter (stage 7)" in labels
     assert at.session_state["chunk7_contextualize"] == bool(_DEFAULTS.chunk_contextualize)
 
 

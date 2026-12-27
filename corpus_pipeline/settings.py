@@ -80,36 +80,19 @@ class TrainingSettings:
         "METADATA_CHUNKER", "semantic" if env_bool("METADATA_SEMANTIC_ENABLED") else "recursive"))
     metadata_embedding_model: str = field(default_factory=lambda: os.getenv(
         "METADATA_EMBEDDING_MODEL", "local://Qwen/Qwen3-Embedding-8B"))
-    metadata_neural_model: str = field(default_factory=lambda: os.getenv(
-        "METADATA_NEURAL_MODEL", "mirth/chonky_modernbert_base_1"))
-    metadata_neural_device: str = field(default_factory=lambda: os.getenv("METADATA_NEURAL_DEVICE", "cpu"))
-    metadata_neural_min_chars: int = field(default_factory=lambda: int(os.getenv("METADATA_NEURAL_MIN_CHARS", "10")))
     metadata_chunk_legal_documents: bool = field(default_factory=lambda: env_bool("METADATA_CHUNK_LEGAL_DOCUMENTS"))
     chunk_repair_enabled: bool = field(default_factory=lambda: env_bool("CHUNK_REPAIR_ENABLED"))
     chunk_repair_max_calls: int = field(default_factory=lambda: int(os.getenv("CHUNK_REPAIR_MAX_CALLS", "20")))
     chunk_judge_mode: str = field(default_factory=lambda: os.getenv("CHUNK_JUDGE_MODE", "heuristic"))
-    # Chunking stage: structure-aware + semantic boundaries, contextualization, standalone judge.
+    # Chunking stage: canonical plan (structure sections + Chonkie proposals, integrity
+    # fallback), contextualization, standalone judge.
     chunk_min_tokens: int = field(default_factory=lambda: int(os.getenv("CHUNK_MIN_TOKENS", "200")))
     chunk_max_tokens: int = field(default_factory=lambda: int(os.getenv("CHUNK_MAX_TOKENS", "600")))
     chunk_semantic: bool = field(default_factory=lambda: env_bool("CHUNK_SEMANTIC", True))
-    # Valley thresholds: split adjacent candidates below the threshold. Per-language
-    # values sit below same-topic similarity and above unrelated pairs (recorded in
-    # data/embedding-sanity.json); retune from judge deltas, not by guess.
-    chunk_similarity_threshold: float = field(default_factory=lambda: float(os.getenv(
-        "CHUNK_SIMILARITY_THRESHOLD", "0.55")))
-    chunk_similarity_threshold_ar: float = field(default_factory=lambda: float(os.getenv(
-        "CHUNK_SIMILARITY_THRESHOLD_AR", "0.60")))
-    chunk_similarity_threshold_fr: float = field(default_factory=lambda: float(os.getenv(
-        "CHUNK_SIMILARITY_THRESHOLD_FR", "0.45")))
-    chunk_similarity_threshold_en: float = field(default_factory=lambda: float(os.getenv(
-        "CHUNK_SIMILARITY_THRESHOLD_EN", "0.35")))
     chunk_contextualize: bool = field(default_factory=lambda: env_bool("CHUNK_CONTEXTUALIZE", True))
     chunk_concurrency: int = field(default_factory=lambda: int(os.getenv("CHUNK_CONCURRENCY", "2")))
     chunk_judge_batch_size: int = field(default_factory=lambda: int(os.getenv("CHUNK_JUDGE_BATCH_SIZE", "5")))
     chunk_judge_sample_size: int = field(default_factory=lambda: int(os.getenv("CHUNK_JUDGE_SAMPLE_SIZE", "30")))
-    # Sentence segmentation: wtpsplit SaT (optional dependency); empty = deterministic only.
-    sentence_segmenter_model: str = field(default_factory=lambda: os.getenv(
-        "SENTENCE_SEGMENTER_MODEL", "segment-any-text/sat-3l-sm"))
     # Local embedder (semantic boundaries + metadata stage): optional sentence-transformers dep.
     local_embedding_model: str = field(default_factory=lambda: os.getenv(
         "LOCAL_EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-8B"))
@@ -137,11 +120,11 @@ class TrainingSettings:
         """Validate only metadata knobs so legacy commands keep their defaults."""
         if min(self.metadata_max_calls, self.metadata_max_attempts, self.metadata_max_tokens,
                self.metadata_chunk_chars, self.metadata_chunk_tokens, self.metadata_similarity_window,
-               self.metadata_neural_min_chars, self.metadata_promotion_documents,
+               self.metadata_promotion_documents,
                self.metadata_eval_min_examples) < 1:
             raise ValueError("Metadata budgets, chunk sizes, windows, and recurrence must be positive.")
         if self.metadata_chunker not in {"recursive", "semantic", "neural"}:
-            raise ValueError("METADATA_CHUNKER must be recursive, semantic, or neural.")
+            raise ValueError("METADATA_CHUNKER must be recursive, semantic, or neural (deprecated).")
         if self.metadata_skip_window != 0:
             raise ValueError("METADATA_SKIP_WINDOW must be 0: canonical chunks must remain contiguous.")
         if self.metadata_include_delim not in {"prev", "next"} or not self.metadata_delimiters or any(
@@ -156,11 +139,6 @@ class TrainingSettings:
         """Validate opt-in chunk-boundary repair settings."""
         if type(self.chunk_repair_max_calls) is not int or self.chunk_repair_max_calls < 0:
             raise ValueError("CHUNK_REPAIR_MAX_CALLS cannot be negative.")
-
-    def chunk_similarity_thresholds(self) -> dict[str, float]:
-        """Per-language valley thresholds; language overrides beat the shared default."""
-        return {"ar": self.chunk_similarity_threshold_ar, "fr": self.chunk_similarity_threshold_fr,
-                "en": self.chunk_similarity_threshold_en, "default": self.chunk_similarity_threshold}
 
     def validate_training(self) -> None:
         """Reject unsafe cost controls and invalid threshold ordering."""
@@ -194,8 +172,6 @@ class TrainingSettings:
             raise ValueError("Chunk token bounds, concurrencies, and judge batch size must be positive.")
         if self.chunk_judge_sample_size < 0:
             raise ValueError("CHUNK_JUDGE_SAMPLE_SIZE cannot be negative.")
-        if any(not 0 <= value <= 1 for value in self.chunk_similarity_thresholds().values()):
-            raise ValueError("Chunk similarity thresholds must be between 0 and 1.")
         if self.local_embedding_style not in {"auto", "e5", "qwen3"}:
             raise ValueError("LOCAL_EMBEDDING_STYLE must be auto, e5, or qwen3.")
         if self.embedding_device not in {"auto", "cuda", "cpu"}:

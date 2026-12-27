@@ -276,19 +276,19 @@ def test_chonkie_wrapper_dimension_tracks_mrl_target(monkeypatch):
 # --- metadata stage integration ----------------------------------------------------
 
 def test_metadata_local_scheme_resolves_through_embedder(monkeypatch):
-    import corpus_pipeline.metadata.chunking as chunking
+    import corpus_pipeline.chunking.service as service
     sentinel = object()
-    monkeypatch.setattr(module, "chonkie_embeddings", lambda model: sentinel)
-    resolved = chunking._resolve_embedding_model("local://Qwen/Qwen3-Embedding-8B", PipelineConfig())
+    monkeypatch.setattr("corpus_pipeline.chunking.embedder.chonkie_embeddings", lambda model: sentinel)
+    resolved = service.resolve_embedding_model("local://Qwen/Qwen3-Embedding-8B", PipelineConfig())
     assert resolved is sentinel
 
 
 def test_metadata_bare_identifier_passes_through():
-    import corpus_pipeline.metadata.chunking as chunking
-    assert chunking._resolve_embedding_model("minishlab/potion-base-8M") == "minishlab/potion-base-8M"
+    import corpus_pipeline.chunking.service as service
+    assert service.resolve_embedding_model("minishlab/potion-base-8M") == "minishlab/potion-base-8M"
 
 
 def test_metadata_local_scheme_requires_a_model_name():
-    import corpus_pipeline.metadata.chunking as chunking
+    import corpus_pipeline.chunking.service as service
     with pytest.raises(ValueError, match="sentence-transformers model"):
-        chunking._resolve_embedding_model("local://")
+        service.resolve_embedding_model("local://")

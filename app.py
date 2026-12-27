@@ -35,7 +35,6 @@ from services import (
     _test_connection,
 )
 from config import DEFAULT_PROVIDER, provider_choices
-from corpus_pipeline.metadata.chunking import NEURAL_SUPPORTED_MODELS
 
 NAV_PAGES = [
     "Vue d'ensemble",
@@ -61,9 +60,9 @@ ARTIFACT_FILES = {
 }
 
 CHUNKER_LABELS = {
-    "recursive": "Découpage récursif déterministe",
-    "semantic": "Chonkie SemanticChunker",
-    "neural": "Chonkie NeuralChunker",
+    "semantic": "Chonkie SemanticChunker (sémantique)",
+    "recursive": "Fallback d'intégrité — découpage récursif déterministe",
+    "neural": "NeuralChunker (déprécié — fallback d'intégrité)",
 }
 
 LANGUAGE_LABELS = {"ar": "Arabe", "fr": "Français", "en": "Anglais"}
@@ -584,17 +583,12 @@ def _page_prepare() -> None:
     state.setdefault("prep_chunk_legal", _DEFAULTS.metadata_chunk_legal_documents)
     state.setdefault("prep_max_calls", _DEFAULTS.metadata_max_calls)
     state.setdefault("prep_meta_model", _DEFAULTS.metadata_model)
-    state.setdefault("prep_neural_model", _DEFAULTS.metadata_neural_model)
-    state.setdefault("prep_neural_device", _DEFAULTS.metadata_neural_device)
-    state.setdefault("prep_neural_min_chars", _DEFAULTS.metadata_neural_min_chars)
     state.setdefault("prep_embedding", _DEFAULTS.metadata_embedding_model)
     state.setdefault("prep_live_metadata", False)
     state.setdefault("prep_artifact", "Chunks originaux")
     state.setdefault("prep_max_samples", _DEFAULTS.synthesis_max_samples)
     state.setdefault("prep_topic_max_calls", _DEFAULTS.topic_max_calls)
     state.setdefault("prep_overrides", MANUAL_OVERRIDES_DEFAULT)
-    state.setdefault("chunk7_folder", "")
-    state.setdefault("chunk7_semantic", bool(_DEFAULTS.chunk_semantic))
     state.setdefault("chunk7_contextualize", bool(_DEFAULTS.chunk_contextualize))
     state.setdefault("chunk_judge_mode", _DEFAULTS.chunk_judge_mode)
     state.setdefault("chunk_judge_budget", 100)
@@ -612,13 +606,6 @@ def _page_prepare() -> None:
     st.caption("Dossier par défaut : sortie nettoyage. " + _SUGGESTED_HINT)
     st.selectbox("Stratégie de découpage", options=list(CHUNKER_LABELS), key="prep_chunker",
                  format_func=CHUNKER_LABELS.__getitem__)
-    if state["prep_chunker"] == "neural":
-        neural_options = list(dict.fromkeys([*NEURAL_SUPPORTED_MODELS,
-                                             _DEFAULTS.metadata_neural_model]))
-        st.selectbox("Modèle NeuralChunker", options=neural_options, key="prep_neural_model")
-        st.text_input("Périphérique NeuralChunker", key="prep_neural_device")
-        st.number_input("Taille minimale (caractères)", key="prep_neural_min_chars",
-                        value=state["prep_neural_min_chars"], min_value=0, step=1)
     if state["prep_chunker"] == "semantic":
         embedding_options = list(dict.fromkeys(
             [*EMBEDDING_PRESETS, _DEFAULTS.metadata_embedding_model or ""]))
@@ -631,7 +618,6 @@ def _page_prepare() -> None:
         "metadata_similarity_window": chunker == "semantic",
         "metadata_delimiters": chunker == "semantic",
         "metadata_include_delim": chunker == "semantic",
-        "metadata_chunk_tokens": chunker != "neural",
     }
     with st.expander("Paramètres de découpage avancés"):
         _settings_panel("metadata_chunking", "mc", "Découpage (métadonnées)", visibility)
@@ -644,30 +630,25 @@ def _page_prepare() -> None:
             _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
             _text("gen_base_url"), _text("gen_model"),
             chunker, state.get("prep_embedding", ""), state["prep_chunk_legal"],
-            state.get("prep_neural_model", ""), _text("prep_neural_device"),
-            state.get("prep_neural_min_chars", 0),
             *_settings_values("metadata_chunking", "mc"),
             *_settings_values("metadata_extraction", "me"),
             *_settings_values("generation", "gen"))
     _render_metadata_result("prep_chunks")
 
-    st.markdown("**Découpage structure+sémantique (stage 7)** — juge LLM et export Qdrant.")
-    st.caption("Chunking de TXT/MD nettoyés → `chunking/` : en-têtes de contexte, provenance "
-               "exacte, juge et export Qdrant. Les boundaryes sémantiques peuvent charger "
-               "l'embedder local ; la contextualisation appelle le fournisseur de texte "
-               "configuré dans la rubrique « Paires QA ».")
-    st.file_uploader("Fichiers TXT/MD nettoyés", type=["txt", "md"], key="chunk7_uploads",
-                     accept_multiple_files=True)
-    st.text_input("…ou dossier", key="chunk7_folder")
-    st.checkbox("Boundaryes sémantiques (embedder local)", key="chunk7_semantic")
+    st.markdown("**Poursuite stage 7 — en-têtes, contextualisation, juge et export Qdrant** — "
+                "mêmes fichiers et même stratégie de découpage ; écrit `chunking/`.")
+    st.caption("Le plan de découpage est identique (même service canonique) ; la poursuite "
+               "ajoute en-têtes de contexte, provenance exacte, contextualisation "
+               "(fournisseur de texte) et export Qdrant.")
     st.checkbox("Contextualiser les chunks (fournisseur de texte)", key="chunk7_contextualize")
-    if st.button("Lancer le découpage", key="btn::prep-chunk7", type="primary"):
-        files = services._materialize_uploads(state.get("chunk7_uploads"))
+    if st.button("Découper, contextualiser et exporter (stage 7)", key="btn::prep-chunk7",
+                 type="primary"):
+        files = services._materialize_uploads(state.get("prep_uploads"))
         st.session_state["result:prep_chunk7"] = services._run_chunk(
-            files, _text("chunk7_folder"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            files, _text("prep_folder"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
             _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
             _text("gen_base_url"), _text("gen_model"),
-            _flag("chunk7_semantic"), _flag("chunk7_contextualize"))
+            chunker == "semantic", _flag("chunk7_contextualize"))
     _render_stage_result("prep_chunk7")
 
     st.markdown("**Juge LLM des chunks** — note la qualité des chunks (structure et "
@@ -716,8 +697,6 @@ def _page_prepare() -> None:
             _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
             _text("gen_base_url"), _text("prep_meta_model"),
             chunker, state.get("prep_embedding", ""), state["prep_chunk_legal"],
-            state.get("prep_neural_model", ""), _text("prep_neural_device"),
-            state.get("prep_neural_min_chars", 0),
             *_settings_values("metadata_chunking", "mc"),
             *_settings_values("metadata_extraction", "me"),
             *_settings_values("generation", "gen"))

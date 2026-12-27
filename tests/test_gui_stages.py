@@ -211,7 +211,7 @@ def test_metadata_gui_passes_chonkie_settings_to_the_run(tmp_path: Path, monkeyp
     assert "Chonkie: 1 documents" in result[1]
 
 
-def test_metadata_gui_passes_neural_selection_and_parameters(tmp_path: Path, monkeypatch) -> None:
+def test_metadata_gui_passes_deprecated_neural_selection(tmp_path: Path, monkeypatch) -> None:
     import corpus_pipeline.metadata.runner as runner
     from services import _run_metadata
 
@@ -219,22 +219,20 @@ def test_metadata_gui_passes_neural_selection_and_parameters(tmp_path: Path, mon
     captured = {}
 
     def fake_discover(paths, config, *, dry_run=False):
-        captured.update(chunker=config.metadata_chunker, model=config.metadata_neural_model,
-                        device=config.metadata_neural_device, min_chars=config.metadata_neural_min_chars,
+        captured.update(chunker=config.metadata_chunker,
                         semantic_enabled=config.metadata_semantic_enabled)
         return {"processed": 1, "model_calls": 0, "review_cases": 0,
-                "chunkers": {"chonkie_neural_1.7.0": 1}}
+                "chunkers": {"paragraph_recursive": 1}}
 
     monkeypatch.setattr(runner, "discover_metadata", fake_discover)
     monkeypatch.setattr("corpus_pipeline.settings.load_json", lambda _: {"fields": []})
     result = _run_metadata(
         [str(source)], "", False, False, 5, str(tmp_path / "training"),
         "openai_compatible", "", "", "", "neural", "",
-        "custom/neural-model", "cuda:0", 24, *_settings("metadata"))
+        *_settings("metadata"))
 
     assert result[0] is not None
-    assert captured == {"chunker": "neural", "model": "custom/neural-model", "device": "cuda:0",
-                        "min_chars": 24, "semantic_enabled": False}
+    assert captured == {"chunker": "neural", "semantic_enabled": False}
 
 
 def test_benchmark_tab_reads_history_from_extraction(tmp_path: Path) -> None:
@@ -291,8 +289,7 @@ def test_every_runtime_setting_is_available_or_has_a_nonredundant_equivalent():
         "manual_overrides_path", "synthesis_max_samples", "synthesis_screening_mode",
         "topic_max_calls", "stage_output_dir", "metadata_model", "metadata_llm_enabled",
         "metadata_max_calls", "metadata_semantic_enabled", "metadata_embedding_model", "review_llm_enabled",
-        "metadata_chunker", "metadata_neural_model", "metadata_neural_device", "metadata_neural_min_chars",
-        "metadata_chunk_legal_documents", "chunk_judge_mode",
+        "metadata_chunker", "metadata_chunk_legal_documents", "chunk_judge_mode",
     }
     # Stage buttons replace CLI auto-selection flags; skip-window is fixed by the source contract.
     equivalents = {"synthesis_enabled", "metadata_enabled", "review_enabled", "corpus_processing_enabled",
@@ -469,14 +466,11 @@ def test_streamlit_controls_are_shared_and_not_duplicated():
     assert values["gov_path"] == str(root / "synthesis" / "qa.jsonl")
     assert values["review_quality_path"] == str(root / "review" / "audit.jsonl")
 
-    # Chunker selection: three strategies, config defaults for neural and embeddings.
+    # Chunker selection: three strategies (neural deprecated), config default embeddings.
     chunker = next(s for s in at.selectbox if s.key == "prep_chunker")
     assert len(chunker.options) == 3
     assert at.session_state["prep_chunker"] in {"recursive", "semantic", "neural"}
     assert at.session_state["prep_embedding"] == _DEFAULTS.metadata_embedding_model
-    assert at.session_state["prep_neural_model"] == _DEFAULTS.metadata_neural_model
-    assert at.session_state["prep_neural_device"] == _DEFAULTS.metadata_neural_device
-    assert at.session_state["prep_neural_min_chars"] == _DEFAULTS.metadata_neural_min_chars
     # Evaluation thresholds live on the quality page, not in the metadata panels.
     assert not any(key.startswith(("mc::metadata_eval", "me::metadata_eval"))
                    for key in at.session_state)
@@ -725,7 +719,7 @@ def test_format_and_semantic_cleaning_are_independent():
 def test_chunking_gui_never_enables_metadata_network_calls(tmp_path, monkeypatch):
     from services import _run_synthesis_chunking
     captured = {}
-    def fake(*args):
+    def fake(*args, **kwargs):
         captured["use_model"] = args[3]
         return ({}, "done", [], [], [])
     monkeypatch.setattr("services._run_synthesis_metadata", fake)
@@ -812,7 +806,7 @@ def test_synthesis_chunking_callback_passes_legal_override(tmp_path, monkeypatch
     source = tmp_path / "source.txt"
     source.write_text("Generic text", encoding="utf-8")
     _run_metadata([str(source)], "", True, False, 5, str(tmp_path / "out"), "openai_compatible", "", "", "",
-                  "semantic", "local://Qwen/Qwen3-Embedding-8B", "neural-model", "cpu", 10,
+                  "semantic", "local://Qwen/Qwen3-Embedding-8B",
                   *_settings("metadata"), chunker_on_legal=True)
     assert captured["chunk_legal"] is True
     # The UI checkbox defaults to off.
