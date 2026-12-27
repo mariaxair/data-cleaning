@@ -596,6 +596,10 @@ def _page_prepare() -> None:
     state.setdefault("chunk7_folder", "")
     state.setdefault("chunk7_semantic", bool(_DEFAULTS.chunk_semantic))
     state.setdefault("chunk7_contextualize", bool(_DEFAULTS.chunk_contextualize))
+    state.setdefault("chunk_judge_mode", _DEFAULTS.chunk_judge_mode)
+    state.setdefault("chunk_judge_budget", 100)
+    state.setdefault("chunk_repair_enabled", _DEFAULTS.chunk_repair_enabled)
+    state.setdefault("chunk_repair_budget", _DEFAULTS.chunk_repair_max_calls)
 
     chunker = state["prep_chunker"]
 
@@ -665,6 +669,31 @@ def _page_prepare() -> None:
             _text("gen_base_url"), _text("gen_model"),
             _flag("chunk7_semantic"), _flag("chunk7_contextualize"))
     _render_stage_result("prep_chunk7")
+
+    st.markdown("**Juge LLM des chunks** — note la qualité des chunks (structure et "
+                "sémantique) avec réparation optionnelle ; rapport dans "
+                "`synthesis/chunking/evaluation.json`.")
+    st.caption("Chunks à juger : " + _SUGGESTED_HINT)
+    st.selectbox("Mode du juge", options=["heuristic", "llm"], key="chunk_judge_mode")
+    st.caption("`heuristic` : juge hors appel modèle ; `llm` : juge modèle (appels fournisseur).")
+    st.number_input("Budget d'appels", key="chunk_judge_budget",
+                    value=state["chunk_judge_budget"], min_value=0, step=1)
+    st.checkbox("Réparation optionnelle", key="chunk_repair_enabled")
+    st.number_input("Budget de réparation", key="chunk_repair_budget",
+                    value=state["chunk_repair_budget"], min_value=0, step=1)
+    if st.button("Juger les chunks", key="btn::prep-judge-chunks", type="primary"):
+        st.session_state["result:eval_chunks"] = services._run_llm_quality_evaluation(
+            "chunks", _text("chunk_eval_path"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("gen_model"),
+            state["chunk_judge_budget"], _flag("chunk_repair_enabled"),
+            state["chunk_repair_budget"],
+            st.session_state.get("mc::metadata_chunk_chars", _setting_default(
+                _DEFAULTS, "metadata_chunk_chars", "int")),
+            st.session_state.get("mc::metadata_chunk_tokens", _setting_default(
+                _DEFAULTS, "metadata_chunk_tokens", "int")),
+            state["chunk_judge_mode"])
+    _render_stage_result("eval_chunks")
 
     # --- Rubrique 2 : création des métadonnées ---
     st.subheader("Création des métadonnées")
@@ -830,42 +859,15 @@ def _page_export() -> None:
 
 def _page_quality() -> None:
     st.title("Qualité & paramètres avancés")
-    st.caption("Évaluations, réparation optionnelle et comparaison de benchmarks. Tous les "
-               "réglages techniques sont derrière des expanders.")
+    st.caption("Évaluations des métadonnées, des paires QA et de la review, plus comparaison "
+               "de benchmarks. Tous les réglages techniques sont derrière des expanders.")
 
     state = st.session_state
-    state.setdefault("chunk_judge_mode", _DEFAULTS.chunk_judge_mode)
-    state.setdefault("chunk_judge_budget", 100)
-    state.setdefault("chunk_repair_enabled", _DEFAULTS.chunk_repair_enabled)
-    state.setdefault("chunk_repair_budget", _DEFAULTS.chunk_repair_max_calls)
     state.setdefault("meta_judge_budget", 100)
     state.setdefault("qa_judge_budget", 100)
     state.setdefault("review_judge_budget", 100)
 
     _generation_panel()
-
-    st.subheader("Qualité des chunks")
-    st.caption("Chunks à évaluer : " + _SUGGESTED_HINT)
-    st.selectbox("Mode du juge", options=["heuristic", "llm"], key="chunk_judge_mode")
-    st.caption("`heuristic` : juge hors appel modèle ; `llm` : juge modèle (appels fournisseur).")
-    st.number_input("Budget d'appels", key="chunk_judge_budget",
-                    value=state["chunk_judge_budget"], min_value=0, step=1)
-    st.checkbox("Réparation optionnelle", key="chunk_repair_enabled")
-    st.number_input("Budget de réparation", key="chunk_repair_budget",
-                    value=state["chunk_repair_budget"], min_value=0, step=1)
-    if st.button("Évaluer la qualité des chunks", key="btn::eval-chunks", type="primary"):
-        st.session_state["result:eval_chunks"] = services._run_llm_quality_evaluation(
-            "chunks", _text("chunk_eval_path"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
-            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
-            _text("gen_base_url"), _text("gen_model"),
-            state["chunk_judge_budget"], _flag("chunk_repair_enabled"),
-            state["chunk_repair_budget"],
-            st.session_state.get("mc::metadata_chunk_chars", _setting_default(
-                _DEFAULTS, "metadata_chunk_chars", "int")),
-            st.session_state.get("mc::metadata_chunk_tokens", _setting_default(
-                _DEFAULTS, "metadata_chunk_tokens", "int")),
-            state["chunk_judge_mode"])
-    _render_stage_result("eval_chunks")
 
     st.subheader("Qualité des métadonnées")
     st.caption("JSONL de métadonnées : " + _SUGGESTED_HINT)

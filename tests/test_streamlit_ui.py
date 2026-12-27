@@ -304,7 +304,7 @@ def test_agent_input_choice_never_prefills_repaired_chunks() -> None:
 def test_chunk_judge_mode_default_matches_config() -> None:
     from services import _DEFAULTS
     at = _app()
-    at.session_state["nav"] = "Qualité & paramètres avancés"
+    at.session_state["nav"] = "Préparer les contenus"
     _run(at)
 
     assert at.session_state["chunk_judge_mode"] == _DEFAULTS.chunk_judge_mode
@@ -319,8 +319,12 @@ def test_quality_evaluation_buttons_exist_with_french_labels() -> None:
     _run(at)
 
     labels = {b.label for b in at.button}
-    assert {"Évaluer la qualité des chunks", "Évaluer la qualité des métadonnées",
+    assert {"Évaluer la qualité des métadonnées",
             "Évaluer la qualité des questions-réponses", "Évaluer la qualité de la review"} <= labels
+    # The chunk judge lives under the Chunking rubrique of the prepare page.
+    at.session_state["nav"] = "Préparer les contenus"
+    _run(at)
+    assert "Juger les chunks" in {b.label for b in at.button}
 
 
 def test_benchmark_folders_are_shared_between_ocr_and_quality_pages() -> None:

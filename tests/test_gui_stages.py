@@ -517,8 +517,11 @@ def test_quality_evaluation_gui_callbacks_use_separate_reports(tmp_path, monkeyp
 
     quality = _ui("Qualité & paramètres avancés")
     labels = {b.label for b in quality.button}
-    assert {"Évaluer la qualité des chunks", "Évaluer la qualité des métadonnées",
+    assert {"Évaluer la qualité des métadonnées",
             "Évaluer la qualité des questions-réponses", "Évaluer la qualité de la review"} <= labels
+    # The chunk judge lives under the Chunking rubrique of the prepare page.
+    prepare = _ui("Préparer les contenus")
+    assert "Juger les chunks" in {b.label for b in prepare.button}
 
 
 def test_chunk_evaluation_gui_emits_derived_referrals_without_replacing_raw(tmp_path, monkeypatch):
@@ -788,7 +791,7 @@ def test_chunk_repair_gui_withholds_provider_errors(tmp_path, monkeypatch):
 
 def test_chunk_judge_mode_dropdown_matches_config_default():
     from services import _DEFAULTS
-    at = _ui("Qualité & paramètres avancés")
+    at = _ui("Préparer les contenus")
     assert at.session_state["chunk_judge_mode"] == _DEFAULTS.chunk_judge_mode
     selectboxes = [s for s in at.selectbox if s.key == "chunk_judge_mode"]
     assert len(selectboxes) == 1
