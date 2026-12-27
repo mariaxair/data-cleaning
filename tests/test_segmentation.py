@@ -161,6 +161,26 @@ def test_sat_disabled_and_empty_text():
     assert spans == [] and method == "deterministic" and reason == "empty"
 
 
+def test_sat_wtpsplit_2x_split_api(monkeypatch):
+    """wtpsplit 2.x renamed segment() to split(); both shapes are accepted."""
+    from types import SimpleNamespace
+    monkeypatch.setitem(sys.modules, "wtpsplit",
+                        SimpleNamespace(SaT=type("SaT", (), {"__init__": lambda self, name: None,
+                                                              "split": lambda self, text: ["Un.", "Deux."]})))
+    spans, method, reason = SentenceSegmenter().split("Un. Deux.")
+    assert method == "sat" and reason == ""
+    assert spans == [(0, 3), (4, 9)]
+
+
+def test_sat_without_segment_or_split_degrades(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setitem(sys.modules, "wtpsplit",
+                        SimpleNamespace(SaT=type("SaT", (), {"__init__": lambda self, name: None})))
+    _, method, reason = SentenceSegmenter().split("Premier. Deuxième.")
+    assert method == "deterministic"
+    assert reason.startswith("sat_failed:")
+
+
 def test_detect_language():
     assert detect_language("abc") == "unknown"  # fewer than 8 letters
     assert detect_language("يقضي الفصل الأول بتعديل المادة الخامسة وتُنص على ما يأتي") == "ar"

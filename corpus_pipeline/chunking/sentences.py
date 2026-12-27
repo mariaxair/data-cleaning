@@ -154,8 +154,29 @@ class SentenceSegmenter:
     def model(self):
         if self._sat is None:
             from wtpsplit import SaT
-            self._sat = SaT.from_pretrained(self.model_name)
+            # wtpsplit 1.x: SaT.from_pretrained(name); 2.x: SaT(name) directly,
+            # re-prepending its default hub_prefix ("segment-any-text") to the
+            # model name, so a full HF ID must arrive without that prefix.
+            loader = getattr(SaT, "from_pretrained", None)
+            if callable(loader):
+                self._sat = loader(self.model_name)
+            else:
+                name = self.model_name
+                if name.startswith("segment-any-text/"):
+                    name = name[len("segment-any-text/"):]
+                self._sat = SaT(name)
         return self._sat
+
+    @staticmethod
+    def _sentences(sat, text: str) -> list[str]:
+        """1.x exposes segment(), 2.x exposes split(); both return sentence strings."""
+        segment = getattr(sat, "segment", None)
+        if callable(segment):
+            return segment(text)
+        split = getattr(sat, "split", None)
+        if callable(split):
+            return split(text)
+        raise AttributeError("wtpsplit SaT exposes neither segment() nor split()")
 
     def split(self, text: str) -> tuple[list[tuple[int, int]], str, str]:
         if not text.strip():
@@ -163,7 +184,7 @@ class SentenceSegmenter:
         if not self.model_name.strip():
             return split_sentence_spans(text), "deterministic", "segmenter disabled"
         try:
-            sentences = self.model.segment(text)
+            sentences = self._sentences(self.model, text)
         except ImportError as exc:
             return split_sentence_spans(text), "deterministic", f"wtpsplit unavailable: {exc}"
         except Exception as exc:  # native failure degrades the document, never kills the run
