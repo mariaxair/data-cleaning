@@ -379,7 +379,7 @@ def test_metadata_budget_resume_failure_no_secret_leak_and_preflight(tmp_path):
 
 def test_metadata_cli_and_gui_dry_run_offline(tmp_path, monkeypatch):
     import cli
-    from app import _run_metadata
+    from services import _run_metadata
     path = tmp_path / "source.txt"
     path.write_text("Example University", encoding="utf-8")
     output = tmp_path / "out"

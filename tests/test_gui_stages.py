@@ -5,8 +5,9 @@ import time
 from pathlib import Path
 
 import pytest
+from streamlit.testing.v1 import AppTest
 
-from app import (
+from services import (
     STAGE_SETTINGS,
     _apply_stage_settings,
     _concurrency_value,
@@ -24,6 +25,17 @@ from app import (
 )
 from config import PipelineConfig
 from corpus_pipeline.processor import process_batch
+
+APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
+
+
+def _ui(nav: str) -> AppTest:
+    """Open one Streamlit page offline; assert it rendered without exceptions."""
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30)
+    at.session_state["nav"] = nav
+    at.run()
+    assert not at.exception, f"AppTest exception: {[str(e.value) for e in at.exception]}"
+    return at
 
 
 def _cleaned_source(path: Path) -> Path:
@@ -141,7 +153,7 @@ def test_extraction_stream_reports_live_activity(tmp_path: Path, monkeypatch) ->
             "pages_routed_to_ocr": 0, "total_characters": 5, "provider": "openai_compatible",
         }
 
-    monkeypatch.setattr("app.process_batch", fake_process_batch)
+    monkeypatch.setattr("services.process_batch", fake_process_batch)
     chunks = list(_run_stream(
         [str(source)], "", "openai_compatible", "", "https://example.invalid/v1", "model", 1, 1, 1))
 
@@ -177,7 +189,7 @@ def test_gui_advanced_settings_override_only_the_selected_run() -> None:
 
 def test_metadata_gui_passes_chonkie_settings_to_the_run(tmp_path: Path, monkeypatch) -> None:
     import corpus_pipeline.metadata.runner as runner
-    from app import _run_metadata
+    from services import _run_metadata
 
     source = _cleaned_source(tmp_path / "source.txt")
     captured = {}
@@ -201,7 +213,7 @@ def test_metadata_gui_passes_chonkie_settings_to_the_run(tmp_path: Path, monkeyp
 
 def test_metadata_gui_passes_neural_selection_and_parameters(tmp_path: Path, monkeypatch) -> None:
     import corpus_pipeline.metadata.runner as runner
-    from app import _run_metadata
+    from services import _run_metadata
 
     source = _cleaned_source(tmp_path / "source.txt")
     captured = {}
@@ -405,8 +417,8 @@ def test_extraction_ui_force_preflight_and_cleaning_report(tmp_path, monkeypatch
                 "files_processed": 1, "files_skipped": 0, "files_failed": 0,
                 "pages_routed_to_ocr": 0, "total_characters": 4, "provider": "openai_compatible"}
 
-    monkeypatch.setattr("app.create_adapter", lambda _: FakeOCR())
-    monkeypatch.setattr("app.process_batch", fake)
+    monkeypatch.setattr("services.create_adapter", lambda _: FakeOCR())
+    monkeypatch.setattr("services.process_batch", fake)
     settings = _settings("extract", output_dir=str(tmp_path / "out"), semantic_rules_enabled=True,
                          page_marker_template="Page {page}\n") + _settings("benchmarks", benchmark_dir=str(tmp_path / "metrics"))
     result = _run([str(source)], "", "openai_compatible", "", "", "model", 2, 3, 1, None, True, True, True, *settings)
@@ -437,42 +449,53 @@ def test_cleared_optional_override_path_really_disables_env_override(monkeypatch
     assert config.manual_overrides_path is None
 
 
-def test_gradio_events_share_controls_and_do_not_duplicate_session_fields():
-    from app import demo
-    import gradio as gr
-    callbacks = {getattr(fn.fn, "__name__", ""): fn for fn in demo.fns.values()}
-    stages = [callbacks[name] for name in (
-        "_run_synthesis_agents", "_run_synthesis_metadata", "_run_governance", "_run_review", "_run_corpus")]
-    roots = [[control for control in fn.inputs if control.label and control.label.startswith("Output root for")]
-             for fn in stages]
-    assert all(len(items) == 1 for items in roots)
-    assert len({items[0]._id for items in roots}) == 1
-    for label, names in (
-        ("Request timeout (seconds)", ("_run_synthesis_agents", "_run_synthesis_metadata", "_run_review")),
-        ("Dialect detection method", ("_run_governance", "_run_review")),
-        ("Benchmark history folder", ("_run_ocr_stream", "_load_benchmarks")),
-    ):
-        controls = [[c for c in callbacks[name].inputs if c.label == label] for name in names]
-        assert all(len(items) == 1 for items in controls)
-        assert len({items[0]._id for items in controls}) == 1
-    metadata = callbacks["_run_synthesis_metadata"].inputs
-    embedding = next(c for c in metadata if c.label == "Embedding model")
-    assert embedding.allow_custom_value
-    assert embedding.value == "local://Qwen/Qwen3-Embedding-8B"
-    chunker = next(c for c in metadata if c.label == "Chunker")
-    assert isinstance(chunker, gr.Dropdown)
-    assert {"recursive", "semantic", "neural"} <= {value for _, value in chunker.choices}
-    assert next(c for c in metadata if c.label == "Neural model (supported by Chonkie 1.7.0)").value == "mirth/chonky_modernbert_base_1"
-    assert next(c for c in metadata if c.label == "Neural device_map").value == "cpu"
-    assert next(c for c in metadata if c.label == "Neural minimum characters per chunk").value == 10
-    chunker_callback = next(fn for fn in demo.fns.values()
-                            if getattr(fn.fn, "__name__", "") == "_chunker_visibility")
-    assert len(chunker_callback.outputs) == 9
-    assert not any("Evaluation minimum" in (c.label or "") for c in metadata)
+def test_streamlit_controls_are_shared_and_not_duplicated():
+    """One control per concern, shared across pages: one widget key per input,
+    never registered twice, with a single stage root driving every suggestion."""
+    from services import _DEFAULTS
+
+    at = _ui("Préparer les contenus")
+    keys = [t.key for t in at.text_input]
+    assert len(keys) == len(set(keys)), "a suggested path is registered twice"
+    for key in ("clean_folder", "prep_folder", "gov_path", "rev_path", "corpus_path",
+                "chunk_eval_path", "meta_quality_path", "qa_quality_path",
+                "review_quality_path", "prep_path"):
+        assert keys.count(key) == 1
+
+    # Suggested inputs follow the stage root and stay session-only.
+    values = {t.key: t.value for t in at.text_input}
+    root = Path("data")
+    assert values["clean_folder"] == str(root / "ocr")
+    assert values["gov_path"] == str(root / "synthesis" / "qa.jsonl")
+    assert values["review_quality_path"] == str(root / "review" / "audit.jsonl")
+
+    # Chunker selection: three strategies, config defaults for neural and embeddings.
+    chunker = next(s for s in at.selectbox if s.key == "prep_chunker")
+    assert len(chunker.options) == 3
+    assert at.session_state["prep_chunker"] in {"recursive", "semantic", "neural"}
+    assert at.session_state["prep_embedding"] == _DEFAULTS.metadata_embedding_model
+    assert at.session_state["prep_neural_model"] == _DEFAULTS.metadata_neural_model
+    assert at.session_state["prep_neural_device"] == _DEFAULTS.metadata_neural_device
+    assert at.session_state["prep_neural_min_chars"] == _DEFAULTS.metadata_neural_min_chars
+    # Evaluation thresholds live on the quality page, not in the metadata panels.
+    assert not any(key.startswith(("mc::metadata_eval", "me::metadata_eval"))
+                   for key in at.session_state)
+
+    # Benchmark folders are one shared pair of keys across the OCR and quality pages.
+    at = _ui("Importer / OCR")
+    assert "benchmarks::benchmark_dir" in {t.key for t in at.text_input}
+    at.session_state["benchmarks::benchmark_dir"] = "shared-benchmarks"
+    at.run()
+    assert not at.exception
+    at.session_state["nav"] = "Qualité & paramètres avancés"
+    at.run()
+    assert not at.exception
+    shared = {t.key: t.value for t in at.text_input}["benchmarks::benchmark_dir"]
+    assert shared == "shared-benchmarks"
 
 
 def test_quality_evaluation_gui_callbacks_use_separate_reports(tmp_path, monkeypatch):
-    from app import _run_llm_quality_evaluation, demo
+    from services import _run_llm_quality_evaluation
     from corpus_pipeline import benchmark
     from corpus_pipeline.artifacts import write_jsonl
 
@@ -492,14 +515,14 @@ def test_quality_evaluation_gui_callbacks_use_separate_reports(tmp_path, monkeyp
     assert captured[0][2]["judge_model"] == "judge-model" and captured[0][2]["max_calls"] == 0
     assert artifacts == [str(tmp_path / "out/evaluation/qa-quality.json")]
 
-    button_labels = {component.get("props", {}).get("value") for component in demo.config["components"]
-                     if component.get("type") == "button"}
-    assert {"Evaluate chunk quality", "Evaluate metadata quality",
-            "Evaluate question / answer quality", "Evaluate review quality"} <= button_labels
+    quality = _ui("Qualité & paramètres avancés")
+    labels = {b.label for b in quality.button}
+    assert {"Évaluer la qualité des chunks", "Évaluer la qualité des métadonnées",
+            "Évaluer la qualité des questions-réponses", "Évaluer la qualité de la review"} <= labels
 
 
 def test_chunk_evaluation_gui_emits_derived_referrals_without_replacing_raw(tmp_path, monkeypatch):
-    from app import _run_llm_quality_evaluation
+    from services import _run_llm_quality_evaluation
     from corpus_pipeline import benchmark
     from corpus_pipeline.artifacts import read_jsonl, write_jsonl
 
@@ -548,15 +571,18 @@ def test_metadata_gui_cleared_embedding_does_not_reuse_env(tmp_path, monkeypatch
     assert result[0] is not None and captured == [""]
 
 
-def test_gui_has_exactly_seven_ordered_pipeline_tabs():
-    from app import demo
-    tabs = [item["props"]["label"] for item in demo.config["components"] if item["type"] == "tabitem"]
-    assert tabs == ["1 - OCR", "2 - Cleaning", "3 - Synthesis", "4 - Governance",
-                    "5 - Review", "6 - Corpus", "7 - Chunking"]
+def test_gui_has_seven_ordered_pipeline_pages():
+    at = AppTest.from_file(str(APP_PATH), default_timeout=30)
+    at.run()
+    assert not at.exception
+    nav = next(radio for radio in at.radio if radio.key == "nav")
+    assert nav.options == ["Vue d'ensemble", "Importer / OCR", "Nettoyer", "Préparer les contenus",
+                           "Contrôler", "Exporter", "Qualité & paramètres avancés"]
+    assert nav.value == "Vue d'ensemble"
 
 
 def test_ocr_and_cleaning_gui_are_separate_and_resume(tmp_path):
-    from app import _run_ocr_stream, _run_cleaning
+    from services import _run_ocr_stream, _run_cleaning
     source = tmp_path / "raw.txt"
     source.write_text("word word<br>next", encoding="utf-8")
     root = tmp_path / "data"
@@ -579,7 +605,7 @@ def test_ocr_and_cleaning_gui_are_separate_and_resume(tmp_path):
 
 
 def test_ocr_gui_force_ocr_checkbox_reaches_pipeline(tmp_path, monkeypatch):
-    from app import _run_ocr_stream
+    from services import _run_ocr_stream
     source = tmp_path / "scan.pdf"
     source.write_bytes(b"pdf")
     captured = {}
@@ -589,7 +615,7 @@ def test_ocr_gui_force_ocr_checkbox_reaches_pipeline(tmp_path, monkeypatch):
         return {"results": [], "files_processed": 0, "files_skipped": 0, "files_failed": 0,
                 "pages_routed_to_ocr": 0, "total_characters": 0, "provider": "openai_compatible"}
 
-    monkeypatch.setattr("app.process_batch", fake_batch)
+    monkeypatch.setattr("services.process_batch", fake_batch)
     settings = _settings("ocr", benchmark_enabled=False) + _settings("benchmarks")
     updates = list(_run_ocr_stream([str(source)], "", "openai_compatible", "", "", "fake", 1, 1, 1,
                                    False, False, str(tmp_path), True, *settings))
@@ -598,7 +624,7 @@ def test_ocr_gui_force_ocr_checkbox_reaches_pipeline(tmp_path, monkeypatch):
 
 
 def test_metadata_gui_exports_exact_chunks_under_synthesis(tmp_path):
-    from app import _run_synthesis_metadata
+    from services import _run_synthesis_metadata
     from corpus_pipeline.artifacts import read_jsonl
     source = _cleaned_source(tmp_path / "law.txt")
     root = tmp_path / "data"
@@ -613,7 +639,7 @@ def test_metadata_gui_exports_exact_chunks_under_synthesis(tmp_path):
 
 
 def test_corpus_gui_excludes_manual_and_rejected_records(tmp_path):
-    from app import _run_corpus
+    from services import _run_corpus
     from corpus_pipeline.artifacts import write_jsonl, read_jsonl
     source = tmp_path / "review.jsonl"
     records = [{"question": "Question?", "answer": "Answer.", "status": status,
@@ -627,7 +653,7 @@ def test_corpus_gui_excludes_manual_and_rejected_records(tmp_path):
 
 
 def test_saved_chunk_agents_dry_run_needs_no_key(tmp_path, monkeypatch):
-    from app import _run_synthesis_agents
+    from services import _run_synthesis_agents
     from corpus_pipeline.artifacts import write_jsonl
     source = tmp_path / "chunks.jsonl"
     write_jsonl(source, [{"text": "substantive text " * 5, "source": "example.txt"}])
@@ -669,12 +695,12 @@ def test_format_and_semantic_cleaning_are_independent():
 
 
 def test_chunking_gui_never_enables_metadata_network_calls(tmp_path, monkeypatch):
-    from app import _run_synthesis_chunking
+    from services import _run_synthesis_chunking
     captured = {}
     def fake(*args):
         captured["use_model"] = args[3]
         return ({}, "done", [], [], [])
-    monkeypatch.setattr("app._run_synthesis_metadata", fake)
+    monkeypatch.setattr("services._run_synthesis_metadata", fake)
     _run_synthesis_chunking(None, "", False, 10, str(tmp_path), "openai_compatible", "", "", "", False, "")
     assert captured["use_model"] is False
 
@@ -692,7 +718,7 @@ def test_default_processor_output_remains_legacy_cleaned_text(tmp_path):
 
 
 def test_chunk_repair_gui_forwards_limits_budget_and_has_explicit_agent_selection(tmp_path, monkeypatch):
-    from app import _run_llm_quality_evaluation, demo
+    from services import _run_llm_quality_evaluation
     from corpus_pipeline import benchmark
     from corpus_pipeline.artifacts import write_jsonl
     source = tmp_path / "chunks.jsonl"
@@ -713,16 +739,16 @@ def test_chunk_repair_gui_forwards_limits_budget_and_has_explicit_agent_selectio
     assert captured["repair_enabled"] and captured["repair_max_calls"] == 8
     assert captured["max_chunk_chars"] == 1234 and captured["max_chunk_tokens"] == 567
     assert captured["judge_mode"] == "heuristic"
-    choices = [c["props"]["choices"] for c in demo.config["components"]
-               if c.get("props", {}).get("label") == "Choose the chunks supplied to the agents"]
-    assert choices and "Repaired chunks" in str(choices)
-    assert not any("chunks-repaired" in str(component.get("props", {}).get("value", ""))
-                   for component in demo.config["components"] if component.get("type") == "textbox")
+    # Agent chunk selection is explicit in the UI; nothing prefills repaired chunks.
+    prep = _ui("Préparer les contenus")
+    choices = next(s for s in prep.selectbox if s.key == "prep_artifact").options
+    assert "Chunks réparés" in choices
+    assert not any("chunks-repaired" in str(t.value) for t in prep.text_input)
     assert _run_llm_quality_evaluation("chunks", str(source), "", "", "", "", "", 0, True, 1.5)[0] is None
 
 
 def test_chunk_repair_gui_withholds_provider_errors(tmp_path, monkeypatch):
-    from app import _run_llm_quality_evaluation
+    from services import _run_llm_quality_evaluation
     from corpus_pipeline import benchmark
     source = tmp_path / "chunks.jsonl"
     source.write_text('{}', encoding="utf-8")
@@ -736,16 +762,16 @@ def test_chunk_repair_gui_withholds_provider_errors(tmp_path, monkeypatch):
 
 
 def test_chunk_judge_mode_dropdown_matches_config_default():
-    from app import _DEFAULTS, demo
-    props = [component.get("props", {}) for component in demo.config["components"]
-             if component.get("props", {}).get("label") == "Judge mode"]
-    assert len(props) == 1
-    assert props[0]["value"] == _DEFAULTS.chunk_judge_mode
-    assert "heuristic" in str(props[0]["choices"]) and "llm" in str(props[0]["choices"])
+    from services import _DEFAULTS
+    at = _ui("Qualité & paramètres avancés")
+    assert at.session_state["chunk_judge_mode"] == _DEFAULTS.chunk_judge_mode
+    selectboxes = [s for s in at.selectbox if s.key == "chunk_judge_mode"]
+    assert len(selectboxes) == 1
+    assert {"heuristic", "llm"} <= set(selectboxes[0].options)
 
 
 def test_synthesis_chunking_callback_passes_legal_override(tmp_path, monkeypatch):
-    from app import _run_synthesis_metadata, demo
+    from services import _run_metadata, _run_synthesis_metadata
     from corpus_pipeline import metadata
     import corpus_pipeline.metadata.runner as runner
     captured = {}
@@ -755,13 +781,13 @@ def test_synthesis_chunking_callback_passes_legal_override(tmp_path, monkeypatch
     monkeypatch.setattr(runner, "discover_metadata", fake_discover)
     monkeypatch.setattr("corpus_pipeline.settings.load_json", lambda _: {"fields": []})
     # Empty path returns early; the callback's actual configuration is asserted through _run_metadata below.
-    from app import _run_metadata
     source = tmp_path / "source.txt"
     source.write_text("Generic text", encoding="utf-8")
     _run_metadata([str(source)], "", True, False, 5, str(tmp_path / "out"), "openai_compatible", "", "", "",
                   "semantic", "local://Qwen/Qwen3-Embedding-8B", "neural-model", "cpu", 10,
                   *_settings("metadata"), chunker_on_legal=True)
     assert captured["chunk_legal"] is True
-    options = [item for item in demo.config["components"]
-               if item.get("props", {}).get("label") == "Use selected chunker for recognized legal documents"]
-    assert len(options) == 1 and options[0]["props"]["value"] is False
+    # The UI checkbox defaults to off.
+    prep = _ui("Préparer les contenus")
+    checkbox = next(c for c in prep.checkbox if c.key == "prep_chunk_legal")
+    assert checkbox.value is False

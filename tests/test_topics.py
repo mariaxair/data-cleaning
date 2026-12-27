@@ -187,7 +187,7 @@ def test_legal_route_falls_back_to_passages_when_no_article_groups(tmp_path):
 
 
 def test_gui_automatic_dry_run_needs_no_manual_overrides(tmp_path):
-    from app import _run_synthesis
+    from services import _run_synthesis
     path = sources(tmp_path)[0]
     summary, status, artifacts = _run_synthesis(
         [str(path)], "", "", 10, True, str(tmp_path / "gui"), "openai_compatible", "",
@@ -227,7 +227,7 @@ def test_general_questions_can_name_real_sections_and_review_is_subject_appropri
 
 
 def test_discovered_groups_are_shown_in_gui_table(tmp_path):
-    from app import _topic_group_rows
+    from services import _topic_group_rows
     config = settings(tmp_path)
     synthesize(sources(tmp_path), config, adapter=FakeTopicModel(), topics_only=True)
     rows = _topic_group_rows(str(config.stage_output_dir), "automatic")
