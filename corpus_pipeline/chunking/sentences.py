@@ -186,6 +186,24 @@ class SentenceSegmenter:
         return spans, "sat", ""
 
 
+def latin_language(text: str) -> str:
+    """Conservative fr/en discriminator over Latin-script text; unknown on a tie.
+
+    Latin script alone proves nothing; a stopword count decides between French
+    and English, and a tie (or no signal) stays unknown. Deterministic, offline.
+    """
+    words = re.findall(r"[^\W\d_]+", text.lower(), flags=re.UNICODE)
+    if not words:
+        return "unknown"
+    fr = sum(1 for word in words if word in _FR_STOPWORDS)
+    en = sum(1 for word in words if word in _EN_STOPWORDS)
+    if fr > en:
+        return "fr"
+    if en > fr:
+        return "en"
+    return "unknown"
+
+
 def detect_language(text: str) -> str:
     """Script + stopword language guess: ar, fr, en, mixed, other, or unknown.
 
@@ -208,13 +226,4 @@ def detect_language(text: str) -> str:
         if scripts["latin"] / total > 0.2:
             return "mixed"
         return "ar"
-    words = re.findall(r"[^\W\d_]+", text.lower(), flags=re.UNICODE)
-    if not words:
-        return "unknown"
-    fr = sum(1 for word in words if word in _FR_STOPWORDS)
-    en = sum(1 for word in words if word in _EN_STOPWORDS)
-    if fr > en:
-        return "fr"
-    if en > fr:
-        return "en"
-    return "unknown"
+    return latin_language(text)

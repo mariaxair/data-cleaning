@@ -42,6 +42,18 @@ def test_language_misplacement_mixing_and_latin_uncertainty():
     assert assess_language("", "ar", 0.2)["decision"] == "manual"
 
 
+def test_latin_branch_discriminates_fr_and_en() -> None:
+    fr = assess_language("Le principe fixe les regles de la circonscription pour les "
+                         "communes et les wilayas du pays.", "fr", 0.2)
+    assert fr["detected"] == "fr" and fr["decision"] == "pass"
+    en = assess_language("The contract has been signed by the ministry and the board "
+                         "for the record of the present case.", "en", 0.2)
+    assert en["detected"] == "en" and en["decision"] == "pass"
+    # No stopword signal at all: the tie stays manual.
+    tie = assess_language("alpha beta gamma delta epsilon", "fr", 0.2)
+    assert tie["detected"] == "unknown" and tie["decision"] == "manual"
+
+
 @pytest.mark.parametrize("probability,verdict", [(0.19, "pass"), (0.2, "manual"),
     (0.5, "manual"), (0.51, "intercept")])
 def test_validated_dialect_thresholds(probability, verdict):

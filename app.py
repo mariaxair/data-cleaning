@@ -1062,6 +1062,33 @@ def _run_corpus(files, input_path, root):
         return None, "Corpus export failed; check the accepted review files and output folder.", []
 
 
+def _run_chunk(files, folder, stage_output, provider, key, base_url, synthesis_model,
+               semantic, contextualize):
+    """Chunking tab: structure+semantic chunking of cleaned TXT/MD."""
+    try:
+        uploads = _collect_paths(files, "", {".txt", ".md"})
+        paths = uploads or _collect_paths(None, folder, {".txt", ".md"})
+        if not paths:
+            return None, "Upload cleaned TXT/MD files or use the folder.", []
+        config = _runtime_config(provider, key, base_url, synthesis_model,
+                                 synthesis_model=synthesis_model, stage_output=stage_output)
+        from corpus_pipeline.chunking.runner import chunk_paths
+        result = chunk_paths(paths, config, semantic=bool(semantic),
+                             contextualize=bool(contextualize))
+        output = _stage_output_path(stage_output) / "chunking"
+        status = (f"{result['documents']} documents -> {result['chunks']} chunks "
+                  f"({result['tokens']} tokens); embedder: {result['embedder']}.")
+        pass_summary = result.get("contextualization")
+        if pass_summary:
+            status += (f" Contextualized: {pass_summary['contextualized']} new, "
+                       f"{pass_summary['cached']} cached, {pass_summary['failed']} failed.")
+        return result, status, _stage_files(
+            output, ("chunks.jsonl", "chunks.export.jsonl", "judge.jsonl",
+                     "judge-summary.json", "chunking-summary.json"))
+    except STAGE_ERRORS as exc:
+        return None, f"Chunking failed: {exc}", []
+
+
 def _run_synthesis_chunking(files, folder, dry_run, max_calls, root, provider, key,
                             base_url, model, semantic, embedding, *settings):
     """Share the metadata preparer, with all metadata API calls explicitly disabled."""
@@ -1429,6 +1456,36 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
             corpus_summary = gr.JSON(label="Corpus summary")
             corpus_downloads = gr.File(label="Training corpus, provenance and summary", file_count="multiple")
 
+        with gr.Tab("7 - Chunking"):
+            gr.Markdown(
+                "Structure-aware and semantic chunking of cleaned TXT/MD with deterministic "
+                "context headers and exact source provenance. Sentence boundaries come from "
+                "SaT when available (deterministic fallback otherwise); semantic valleys use "
+                "the local embedder (LOCAL_EMBEDDING_MODEL). Contextualization rewrites each "
+                "chunk with the text model and caches results by content hash."
+            )
+            with gr.Row():
+                with gr.Column(scale=1):
+                    chunk_stage_uploads = gr.File(
+                        label="Upload cleaned TXT/MD", file_count="multiple",
+                        type="filepath", file_types=[".txt", ".md"])
+                    chunk_stage_folder = gr.Textbox(
+                        label="Or folder of cleaned files",
+                        placeholder="e.g. data/out (leave blank when uploading)")
+                    chunk_stage_semantic = gr.Checkbox(
+                        label="Semantic boundaries (local embedder)", value=True,
+                        info="Falls back to structural chunking when no embedder loads.")
+                    chunk_stage_contextualize = gr.Checkbox(
+                        label="LLM contextualization pass (cached)", value=False,
+                        info="Requires a text model in the generation settings.")
+                    chunk_stage_output = gr.Textbox(label="Stage output folder",
+                                                    value=STAGE_OUTPUT_DEFAULT)
+                    chunk_stage_run = gr.Button("Run chunking", variant="primary")
+                with gr.Column(scale=1):
+                    chunk_stage_status = gr.Textbox(label="Chunking summary", interactive=False)
+                    chunk_stage_summary = gr.JSON(label="Run details")
+                    chunk_stage_downloads = gr.File(label="Chunk artifacts", file_count="multiple")
+
     provider_defaults = [base_url, model, api_key, key_status]
     provider.change(_provider_defaults, inputs=[provider], outputs=provider_defaults)
     demo.load(_provider_defaults, inputs=[provider], outputs=provider_defaults)
@@ -1456,6 +1513,12 @@ with gr.Blocks(title="Corpus Processing Pipeline") as demo:
                     outputs=[synth_summary, synth_status, synth_downloads])
     corpus_run.click(_run_corpus, inputs=[corpus_uploads, corpus_path, stage_output],
                      outputs=[corpus_summary, corpus_status, corpus_downloads])
+    chunk_stage_run.click(
+        _run_chunk,
+        inputs=[chunk_stage_uploads, chunk_stage_folder, chunk_stage_output,
+                gen_provider, gen_api_key, gen_base_url, gen_model,
+                chunk_stage_semantic, chunk_stage_contextualize],
+        outputs=[chunk_stage_summary, chunk_stage_status, chunk_stage_downloads])
 
     generation_defaults = [gen_base_url, gen_model, gen_api_key, gen_status]
     gen_provider.change(_generation_defaults, inputs=[gen_provider], outputs=generation_defaults)

@@ -73,10 +73,12 @@ def test_governance_tab_writes_buckets(tmp_path: Path) -> None:
     summary, status, artifacts = _run_governance(
         [str(sample)], "", str(stage_output))
 
-    assert summary["manual"] == 1
-    assert summary["pass"] == 0
-    assert "1 records" in status and "1 manual" in status
-    assert str(stage_output / "governance" / "manual.jsonl") in artifacts
+    # The sample is unambiguous English: the stopword discriminator passes it
+    # instead of parking it in the manual bucket.
+    assert summary["manual"] == 0
+    assert summary["pass"] == 1
+    assert "1 records" in status and "1 pass" in status
+    assert str(stage_output / "governance" / "pass.jsonl") in artifacts
     assert (stage_output / "governance" / "summary.json").is_file()
 
 
@@ -191,9 +193,9 @@ def test_metadata_gui_passes_chonkie_settings_to_the_run(tmp_path: Path, monkeyp
     monkeypatch.setattr("corpus_pipeline.settings.load_json", lambda _: {"fields": []})
     result = _run_metadata(
         [str(source)], "", False, False, 5, str(tmp_path / "training"),
-        "openai_compatible", "", "", "", True, "ollama://qllama/bge-m3")
+        "openai_compatible", "", "", "", True, "local://Qwen/Qwen3-Embedding-8B")
 
-    assert captured == {"enabled": True, "embedding": "ollama://qllama/bge-m3", "dry_run": False}
+    assert captured == {"enabled": True, "embedding": "local://Qwen/Qwen3-Embedding-8B", "dry_run": False}
     assert "Chonkie: 1 documents" in result[1]
 
 
@@ -546,10 +548,11 @@ def test_metadata_gui_cleared_embedding_does_not_reuse_env(tmp_path, monkeypatch
     assert result[0] is not None and captured == [""]
 
 
-def test_gui_has_exactly_six_ordered_pipeline_tabs():
+def test_gui_has_exactly_seven_ordered_pipeline_tabs():
     from app import demo
     tabs = [item["props"]["label"] for item in demo.config["components"] if item["type"] == "tabitem"]
-    assert tabs == ["1 - OCR", "2 - Cleaning", "3 - Synthesis", "4 - Governance", "5 - Review", "6 - Corpus"]
+    assert tabs == ["1 - OCR", "2 - Cleaning", "3 - Synthesis", "4 - Governance",
+                    "5 - Review", "6 - Corpus", "7 - Chunking"]
 
 
 def test_ocr_and_cleaning_gui_are_separate_and_resume(tmp_path):
@@ -756,7 +759,7 @@ def test_synthesis_chunking_callback_passes_legal_override(tmp_path, monkeypatch
     source = tmp_path / "source.txt"
     source.write_text("Generic text", encoding="utf-8")
     _run_metadata([str(source)], "", True, False, 5, str(tmp_path / "out"), "openai_compatible", "", "", "",
-                  "semantic", "ollama://qllama/bge-m3", "neural-model", "cpu", 10,
+                  "semantic", "local://Qwen/Qwen3-Embedding-8B", "neural-model", "cpu", 10,
                   *_settings("metadata"), chunker_on_legal=True)
     assert captured["chunk_legal"] is True
     options = [item for item in demo.config["components"]
