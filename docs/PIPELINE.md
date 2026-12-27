@@ -1,8 +1,8 @@
 # Corpus pipeline engineering guide
 
-## GUI workflow: six ordered stages
+## GUI workflow: seven ordered stages
 
-The GUI uses exactly **OCR, Cleaning, Synthesis, Governance, Review, Corpus**, in that order.
+The GUI uses exactly **OCR, Cleaning, Synthesis, Governance, Review, Corpus, Chunking**, in that order.
 Its shared root defaults to `data`, independently of the legacy CLI's `data/ocr-out` and
 `data/training` defaults. Existing outputs are not relocated. The root control updates the
 suggested inputs for the following tabs; explicit uploads take precedence. Each stage runs
@@ -101,7 +101,7 @@ Implementation extends existing files: `processor.py` adds the optional raw extr
 `cleaning.py::clean_files` handles standalone cleaning; `metadata/runner.py::export_synthesis_chunks`
 creates the JORADP chunk envelope; `synthesis/runner.py::synthesize_chunks` reuses `generate_unit`
 for separate agents; `review/runner.py` synchronizes repaired aliases; `artifacts.py::export_corpus`
-filters training rows; `app.py` wires the six tabs. No new config framework, provider adapter,
+filters training rows; `app.py` wires the seven tabs. No new config framework, provider adapter,
 environment or model dependency was added. CLI workflows described below remain supported;
 their output roots differ from the new GUI defaults as documented above.
 
@@ -111,8 +111,9 @@ their output roots differ from the new GUI defaults as documented above.
 
 All operational runtime settings are exposed through existing Gradio tabs and collapsed panels.
 `METADATA_SEMANTIC_ENABLED` is **Use Chonkie semantic chunking**; `METADATA_EMBEDDING_MODEL` is an
-editable preset dropdown accepting `ollama://` local-model identifiers, other Chonkie-compatible
-model IDs, or a local directory. The default is the local Ollama embedder `ollama://qllama/bge-m3`.
+editable preset dropdown accepting `local://` sentence-transformers identifiers, other
+Chonkie-compatible model IDs, or a local directory. The default is the local embedder
+`local://Qwen/Qwen3-Embedding-8B` (MRL 4096, prefix-free).
 Disabled semantic mode disables that selector without erasing its value. Dry run never initializes
 embeddings. The selector does not install packages or download models just by changing a choice;
 explicit non-dry execution may load the chosen model. Existing optional-dependency limitations and
@@ -319,7 +320,7 @@ provider/key/base URL/timeout/retry conventions apply. GUI overrides stay in mem
 | `METADATA_CHUNK_CHARS` | 6000 | Generic chunk/request character cap |
 | `METADATA_SEMANTIC_ENABLED` | false | Lazy optional semantic chunker |
 | `METADATA_CHUNK_LEGAL_DOCUMENTS` | false | Use the selected general chunker on recognized legal documents instead of preserving detected article spans |
-| `METADATA_EMBEDDING_MODEL` | `ollama://qllama/bge-m3` | Local Ollama embedder by default; other Chonkie-compatible IDs/local paths also accepted |
+| `METADATA_EMBEDDING_MODEL` | `local://Qwen/Qwen3-Embedding-8B` | Local sentence-transformers embedder by default; other `local://` IDs/Chonkie-compatible IDs/local paths also accepted |
 | `METADATA_SEMANTIC_THRESHOLD` | 0.8 | Uncalibrated Chonkie threshold |
 | `METADATA_CHUNK_TOKENS` | 2048 | Semantic token cap / fallback byte-estimate budget |
 | `METADATA_SIMILARITY_WINDOW` | 3 | Neighbouring-sentence window |
@@ -992,12 +993,8 @@ Paths below are relative to repository root.
 | corpus_pipeline/benchmark.py | Per-document quality/OCR/cleaning/reference metrics, history, comparison |
 | corpus_pipeline/ocr/base.py | OCRAdapter protocol, probe_image, shared retries and safe error redaction |
 | corpus_pipeline/ocr/openai_compatible.py | Endpoint construction, vision payload/response parsing |
-| corpus_pipeline/ocr/openai.py | OpenAI adapter defaults |
-| corpus_pipeline/ocr/heiyu.py | Heiyu compatible adapter defaults |
-| corpus_pipeline/ocr/mistral.py | Mistral compatible adapter defaults |
-| corpus_pipeline/ocr/anthropic.py | Messages API image/auth normalization |
-| corpus_pipeline/ocr/google.py | Gemini image/auth normalization |
-| corpus_pipeline/ocr/azure.py | Azure deployment URL and key normalization |
+| corpus_pipeline/ocr/basalt.py | Basalt local adapter defaults (loopback, keyless) |
+| corpus_pipeline/chunking/ | sentences.py (SaT + deterministic fallback), chunker.py, contextualize.py, judge.py, export.py, runner.py, embedder.py, prompts/ |
 | corpus_pipeline/ocr/registry.py | create_adapter/register_adapter/provider ordering |
 | corpus_pipeline/ocr/__init__.py | Adapter factory exports |
 | corpus_pipeline/rules/__init__.py | apply_rules order and per-family counters |
@@ -1057,7 +1054,7 @@ No complete config object is serialized because it can contain session credentia
 | MIN_VALID_CHAR_RATIO / min_valid_char_ratio | 0.85 | Corruption threshold for SUSPECT |
 | FULL_PAGE_IMAGE_RATIO / full_page_image_ratio | 0.65 | Mostly-image page threshold |
 | PDF_RENDER_DPI / render_dpi | 220 | OCR rendering resolution and page hash |
-| OCR_PROVIDER / ocr_provider | heiyu | Active adapter/profile |
+| OCR_PROVIDER / ocr_provider | basalt | Active adapter/profile |
 | OCR_API_KEY / ocr_api_key | empty | Legacy/session fallback; keys belong in env/UI |
 | session_api_key_override | false | Nonempty GUI key wins for this request/session |
 | OCR_BASE_URL / ocr_base_url | empty -> provider profile | Endpoint override |
@@ -1073,10 +1070,12 @@ No complete config object is serialized because it can contain session credentia
 | LOG_LEVEL | INFO | JSON logger level |
 
 ProviderProfile fields are id, label, api_key_env, base_url, model, requires_base_url, and notes.
-Current profile key variables: HEIYU_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY,
-MISTRAL_API_KEY, AZURE_OPENAI_API_KEY, and OCR_API_KEY for generic compatibility. Resolution:
-nonempty GUI override > selected-provider environment > legacy OCR_API_KEY > config fallback.
-Shell variables take priority over .env. Profile endpoints/models remain documented in README.md.
+Current profile key variables: BASALT_API_KEY (default local provider) and OCR_API_KEY for generic
+OpenAI-compatible compatibility. Loopback hosts (localhost/127.0.0.1/::1/0.0.0.0) may be keyless:
+a placeholder is substituted so the client never rejects an empty key; remote hosts require the
+provider variable. Resolution: nonempty GUI override > selected-provider environment > configured
+key > loopback placeholder. Shell variables take priority over .env. Profile endpoints/models
+remain documented in README.md.
 
 ### Optional-stage settings: environment -> dataclass field
 
@@ -1537,3 +1536,69 @@ This demonstrates the mechanism, not a guarantee that every real graph is recove
 | Multiple nearby independent regions | Conservative deferral on overlapping rescore neighborhoods | May need a later run on explicitly selected derived chunks in a different output directory |
 | Recovery of missing chart data / OCR content | Outside scope | Original content preserved, never invented |
 | Real-provider segmentation improvement | Unvalidated | No live credentials or paid tests used |
+
+## Chunking stage (structure + semantic, stage 7)
+
+`corpus_pipeline/chunking/` turns cleaned TXT/MD into retrieval-ready chunks. Optional
+dependencies (`requirements-semantic.txt`, `requirements-embedding.txt`) are never installed or
+downloaded at runtime; every model-backed path degrades explicitly with a recorded reason.
+
+### Sentence segmentation (`sentences.py`)
+
+wtpsplit SaT (`segment-any-text/sat-3l-sm`, lazy-loaded, optional) segments each block; its
+sentence strings are mapped monotonically back onto exact cleaned-source offsets. The source is
+never normalized — only whole adjacent sentences are grouped. If SaT is unavailable, fails, or
+returns text that is not an exact substring of the source, the deterministic Arabic-aware splitter
+(`.!?؟؛` terminators, abbreviation/decimal guards, RTL/LTR/ALM format marks) takes over. The
+recorded method is `sat | deterministic | mixed | unused` plus a reason string that travels into
+`chunking-summary.json` — degradation is never silent. wtpsplit 1.x (`SaT.from_pretrained`,
+`segment()`) and 2.x (`SaT(name)`, `split()`, hub-prefix dedup) are both supported.
+
+### Chunker (`chunker.py`)
+
+Structural blocks first: page markers, headings, articles, paragraph groups — hard boundaries that
+never split inside an article ruling. Within a block, sentence candidates are embedded
+(`local://Qwen/Qwen3-Embedding-8B` @ 4096, prefix-free, L2-renormalized, batched) and split at
+similarity valleys with per-language thresholds (`CHUNK_SIMULARITY_THRESHOLD_AR/FR/EN`, default
+`CHUNK_SIMULARITY_THRESHOLD=0.55` for shared text); merged groups respect min/max token bounds
+(`CHUNK_MIN_TOKENS=200`, `CHUNK_MAX_TOKENS=600`). Oversized blocks are re-fragmented at SaT-aligned
+spans; a single over-limit sentence is hard-split at words and flagged `degraded`. Boundary kinds:
+`structure | semantic | degraded` — degraded content outranks the close mechanism. Every chunk keeps
+`source_file`, `source_sha256`, exact char offsets into the cleaned text, pages, section path,
+language, boundary kind, and degraded flag. `chunk_document_with_report` adds a `ChunkingReport`
+(documentation, segmentation methods/reasons, semantic diagnostics). Embeddings are used only for
+boundary decisions; the model revision, dimension, normalization, and prompt policy are recorded in
+the artifacts (`embedder.describe()`) so the downstream VDB cutover contract is explicit — no code
+here touches the VDB.
+
+### Contextualization (`contextualize.py`, prompt v2)
+
+Grounded rewrite, not neighbour stuffing: a deterministic header (title, section path, pages,
+language, date) plus at most one short preceding-chunk summary line. The prompt resolves anaphora
+("cet article", "cette loi", "هذه المادة", il/elle/ils), materializes elided subjects, keeps every
+fact/number/date/legal reference, never invents names absent from header+chunk, never translates,
+and ends with one scope line (`Portée :` / `Scope:` / `النطاق:`). JSON out, fence-tolerant
+extraction (`_extract_json_object`), `reasoning_effort: low` by default. Cached by content hash +
+header + preceding line + model + prompt version in the SQLite `text_cache` table; failures carry a
+redacted reason and never kill the run. `CHUNK_CONTEXTUALIZE` (default true), `CHUNK_CONCURRENCY=2`.
+
+### Judge (`judge.py`, prompt v1)
+
+Standalone quality gate: rubric 0-5 with booleans `subject_present`, `references_resolvable`,
+`understandable_alone` and a rationale ≤ 20 words. Chunks with a `contextual_text` are scored twice
+(raw and contextual) so one run produces the before/after deltas. Stratified held-out sample over
+language × boundary kind (`CHUNK_JUDGE_SAMPLE_SIZE=30`, 0 = every chunk), batches of
+`CHUNK_JUDGE_BATCH_SIZE=5`. Invalid or missing entries are recorded, never guessed. Triage signal,
+not certification.
+
+### Runner and CLI
+
+`chunk_paths` / `judge_chunk_files` / `export_chunk_files` write under
+`<stage_output>/chunking/`: `chunks.jsonl` (rich records), `chunks.export.jsonl` (Qdrant payload
+contract: contextual text when present, offsets, `primary_category`, pages, provenance),
+`judge.jsonl`, `judge-summary.json` (overall + per-language means and deltas), `chunking-summary.json`
+(documents, chunks, tokens, embedder description, per-document segmentation/semantic diagnostics,
+contextualization pass summary). CLI: `--chunk` (+ `--no-semantic`, `--no-contextualize`),
+`--judge-chunks`, `--export-chunks`; tri-state flags follow the config when absent. GUI: tab
+**7 - Chunking** (uploads/folder, semantic + contextualize checkboxes, stage output, artifact
+downloads).
