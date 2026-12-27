@@ -1,10 +1,10 @@
 """Interface Streamlit du pipeline de corpus (français).
 
 UI mince au-dessus de ``services.py`` : aucune logique métier ici. Navigation
-par radio dans la barre latérale ; chaque écran a une action primaire, sépare
-entrée / dry-run / exécution réelle / sorties, et stocke son résultat sous une
-clé stable ``result:*`` dans ``session_state`` : un simple rerun (réactivation
-d'un widget, changement de page) ne relance jamais une étape.
+par radio dans la barre latérale ; chaque rubrique a une action primaire, sépare
+entrée / exécution / sorties, et stocke son résultat sous une clé stable
+``result:*`` dans ``session_state`` : un simple rerun (réactivation d'un widget,
+changement de page) ne relance jamais une étape.
 
 Les dix chemins d'entrée suggérés vivent dans la barre latérale ( widgets
 globaux, pré-remplis depuis la racine de sortie) ; les pages les lisent sans
@@ -565,7 +565,7 @@ def _page_cleaning() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Préparer les contenus (chunking, métadonnées, questions, thèmes)
+# Préparer les contenus (trois rubriques : chunking, métadonnées, paires QA)
 # ---------------------------------------------------------------------------
 
 _SUGGESTED_HINT = ("modifiable dans la barre latérale → **Entrées suggérées**.")
@@ -573,33 +573,36 @@ _SUGGESTED_HINT = ("modifiable dans la barre latérale → **Entrées suggérée
 
 def _page_prepare() -> None:
     st.title("Préparer les contenus")
-    st.caption("Découpage, métadonnées et agents de questions-réponses → `synthesis/`. "
-               "Les actions live appellent un fournisseur de texte : le dry-run (activé par "
-               "défaut) ne fait aucun appel modèle.")
+    st.caption("Trois rubriques : chunking, création des métadonnées, génération des paires "
+               "QA → `synthesis/` et `chunking/`. Le chunking est local ; l'extraction LLM "
+               "des métadonnées et les agents QA appellent le fournisseur de texte "
+               "configuré dans « Paires QA ».")
 
     state = st.session_state
-    root = Path(_text("stage_root", STAGE_OUTPUT_DEFAULT)).expanduser()
 
     state.setdefault("prep_chunker", _DEFAULTS.metadata_chunker)
     state.setdefault("prep_chunk_legal", _DEFAULTS.metadata_chunk_legal_documents)
-    state.setdefault("prep_dry_run", True)
     state.setdefault("prep_max_calls", _DEFAULTS.metadata_max_calls)
     state.setdefault("prep_meta_model", _DEFAULTS.metadata_model)
     state.setdefault("prep_neural_model", _DEFAULTS.metadata_neural_model)
     state.setdefault("prep_neural_device", _DEFAULTS.metadata_neural_device)
     state.setdefault("prep_neural_min_chars", _DEFAULTS.metadata_neural_min_chars)
     state.setdefault("prep_embedding", _DEFAULTS.metadata_embedding_model)
+    state.setdefault("prep_live_metadata", False)
     state.setdefault("prep_artifact", "Chunks originaux")
     state.setdefault("prep_max_samples", _DEFAULTS.synthesis_max_samples)
-    state.setdefault("prep_qa_dry_run", True)
     state.setdefault("prep_topic_max_calls", _DEFAULTS.topic_max_calls)
     state.setdefault("prep_overrides", MANUAL_OVERRIDES_DEFAULT)
     state.setdefault("chunk7_folder", "")
     state.setdefault("chunk7_semantic", bool(_DEFAULTS.chunk_semantic))
     state.setdefault("chunk7_contextualize", bool(_DEFAULTS.chunk_contextualize))
 
-    # --- Découpage pour la synthèse (actions distinctes : chunks puis métadonnées) ---
-    st.subheader("Découpage et métadonnées")
+    chunker = state["prep_chunker"]
+
+    # --- Rubrique 1 : chunking (chunks pour les agents + stage 7) ---
+    st.subheader("Chunking")
+    st.markdown("**Chunks pour les agents de questions-réponses** — découpage local, sans "
+                "appel modèle.")
     st.file_uploader("Fichiers à préparer (TXT/MD)", type=["txt", "md"], key="prep_uploads",
                      accept_multiple_files=True)
     st.caption("Dossier par défaut : sortie nettoyage. " + _SUGGESTED_HINT)
@@ -619,7 +622,6 @@ def _page_prepare() -> None:
     st.checkbox("Appliquer le chunker sélectionné aux documents juridiques reconnus",
                 key="prep_chunk_legal")
 
-    chunker = state["prep_chunker"]
     visibility = {
         "metadata_semantic_threshold": chunker == "semantic",
         "metadata_similarity_window": chunker == "semantic",
@@ -629,20 +631,11 @@ def _page_prepare() -> None:
     }
     with st.expander("Paramètres de découpage avancés"):
         _settings_panel("metadata_chunking", "mc", "Découpage (métadonnées)", visibility)
-        _settings_panel("metadata_extraction", "me", "Extraction de métadonnées")
-    _generation_panel()
-
-    col_dry, col_calls = st.columns(2)
-    with col_dry:
-        st.checkbox("Dry-run (aucun appel modèle)", key="prep_dry_run")
-    with col_calls:
-        st.number_input("Appels modèle maximum", key="prep_max_calls",
-                        value=state["prep_max_calls"], min_value=1, step=1)
 
     if st.button("Créer / rafraîchir les chunks", key="btn::prep-chunks", type="primary"):
         files = services._materialize_uploads(state.get("prep_uploads"))
         st.session_state["result:prep_chunks"] = services._run_synthesis_chunking(
-            files, _text("prep_folder"), _flag("prep_dry_run"), state["prep_max_calls"],
+            files, _text("prep_folder"), False, state["prep_max_calls"],
             _text("stage_root", STAGE_OUTPUT_DEFAULT),
             _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
             _text("gen_base_url"), _text("gen_model"),
@@ -654,93 +647,11 @@ def _page_prepare() -> None:
             *_settings_values("generation", "gen"))
     _render_metadata_result("prep_chunks")
 
-    st.markdown("**Extraire les métadonnées et rafraîchir les chunks** — nécessite un "
-                "fournisseur de texte pour l'extraction LLM (le dry-run reste sans appel).")
-    st.text_input("Modèle de métadonnées (METADATA_MODEL)", key="prep_meta_model")
-    state.setdefault("prep_live_metadata", False)
-    st.checkbox("Extraction LLM (sinon dry-run)", key="prep_live_metadata")
-    if st.button("Extraire les métadonnées et rafraîchir les chunks", key="btn::prep-metadata"):
-        files = services._materialize_uploads(state.get("prep_uploads"))
-        st.session_state["result:prep_metadata"] = services._run_synthesis_metadata(
-            files, _text("prep_folder"), _flag("prep_dry_run"), _flag("prep_live_metadata"),
-            state["prep_max_calls"], _text("stage_root", STAGE_OUTPUT_DEFAULT),
-            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
-            _text("gen_base_url"), _text("prep_meta_model"),
-            chunker, state.get("prep_embedding", ""), state["prep_chunk_legal"],
-            state.get("prep_neural_model", ""), _text("prep_neural_device"),
-            state.get("prep_neural_min_chars", 0),
-            *_settings_values("metadata_chunking", "mc"),
-            *_settings_values("metadata_extraction", "me"),
-            *_settings_values("generation", "gen"))
-    _render_metadata_result("prep_metadata")
-
-    # --- Questions / réponses (sous-actions distinctes) ---
-    st.subheader("Agents de questions-réponses")
-    st.markdown("Hors dry-run, chaque unité sélectionnée déclenche un appel au fournisseur "
-                "de texte (coût possible). Le dry-run affiche les unités et le plan sans appel.")
-    st.selectbox("Chunks fournis aux agents",
-                 options=[*ARTIFACT_FILES.keys(), "Chemin personnalisé / import"],
-                 key="prep_artifact")
-    st.caption("Chemin des chunks : " + _SUGGESTED_HINT)
-    st.file_uploader("…ou importez un JSONL de chunks", type=["jsonl"], key="prep_qa_uploads")
-    st.number_input("Échantillon maximum (0 = tous)", key="prep_max_samples",
-                    value=state["prep_max_samples"], min_value=0, step=1)
-    st.checkbox("Dry-run (aucun appel modèle)", key="prep_qa_dry_run")
-    _settings_panel("agents", "ag", "Paramètres questions/réponses")
-
-    col_q, col_a = st.columns(2)
-    with col_q:
-        if st.button("Générer les questions", key="btn::prep-questions", type="primary"):
-            files = services._materialize_uploads(state.get("prep_qa_uploads"))
-            st.session_state["result:prep_questions"] = services._run_synthesis_agents(
-                files, _text("prep_path"), state["prep_max_samples"], _flag("prep_qa_dry_run"),
-                _text("stage_root", STAGE_OUTPUT_DEFAULT),
-                _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
-                _text("gen_base_url"), _text("gen_model"), True,
-                *_settings_values("agents", "ag"), *_settings_values("generation", "gen"))
-    with col_a:
-        if st.button("Générer les réponses", key="btn::prep-answers", type="primary"):
-            files = services._materialize_uploads(state.get("prep_qa_uploads"))
-            st.session_state["result:prep_answers"] = services._run_synthesis_agents(
-                files, _text("prep_path"), state["prep_max_samples"], _flag("prep_qa_dry_run"),
-                _text("stage_root", STAGE_OUTPUT_DEFAULT),
-                _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
-                _text("gen_base_url"), _text("gen_model"), False,
-                *_settings_values("agents", "ag"), *_settings_values("generation", "gen"))
-    _render_stage_result("prep_questions")
-    _render_stage_result("prep_answers")
-
-    # --- Découverte de thèmes (optionnelle) ---
-    with st.expander("Découverte de thèmes (optionnelle)"):
-        st.caption("Regroupe les questions par thème émergent avant la gouvernance. "
-                   "Hors dry-run, appels modèle possibles.")
-        st.text_input("Chemin des overrides manuels", key="prep_overrides")
-        st.number_input("Appels thèmes maximum", key="prep_topic_max_calls",
-                        value=state["prep_topic_max_calls"], min_value=0, step=1)
-        _settings_panel("synthesis", "synth", "Paramètres de synthèse avancés")
-        if st.button("Découvrir les thèmes", key="btn::prep-topics"):
-            files = services._materialize_uploads(state.get("prep_qa_uploads"))
-            st.session_state["result:prep_topics"] = services._run_synthesis(
-                files, _text("prep_folder"), _text("prep_overrides"),
-                state["prep_max_samples"], _flag("prep_qa_dry_run"),
-                _text("stage_root", STAGE_OUTPUT_DEFAULT),
-                _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
-                _text("gen_base_url"), _text("gen_model"), "automatic", True,
-                state["prep_topic_max_calls"],
-                *_settings_values("synthesis", "synth"),
-                *_settings_values("generation", "gen"))
-            st.session_state["result:prep_topic_rows"] = services._topic_group_rows(
-                _text("stage_root", STAGE_OUTPUT_DEFAULT), "automatic")
-        _render_stage_result("prep_topics")
-        topic_rows = st.session_state.get("result:prep_topic_rows")
-        if topic_rows:
-            st.dataframe(_table(topic_rows, ["Thème", "Documents", "Fichiers"]))
-
-    # --- Stage 7 : découpage structure+sémantique (export Qdrant) ---
-    st.subheader("Découpage structure+sémantique (stage 7)")
+    st.markdown("**Découpage structure+sémantique (stage 7)** — juge LLM et export Qdrant.")
     st.caption("Chunking de TXT/MD nettoyés → `chunking/` : en-têtes de contexte, provenance "
                "exacte, juge et export Qdrant. Les boundaryes sémantiques peuvent charger "
-               "l'embedder local ; la contextualisation appelle le fournisseur de texte.")
+               "l'embedder local ; la contextualisation appelle le fournisseur de texte "
+               "configuré dans la rubrique « Paires QA ».")
     st.file_uploader("Fichiers TXT/MD nettoyés", type=["txt", "md"], key="chunk7_uploads",
                      accept_multiple_files=True)
     st.text_input("…ou dossier", key="chunk7_folder")
@@ -754,6 +665,96 @@ def _page_prepare() -> None:
             _text("gen_base_url"), _text("gen_model"),
             _flag("chunk7_semantic"), _flag("chunk7_contextualize"))
     _render_stage_result("prep_chunk7")
+
+    # --- Rubrique 2 : création des métadonnées ---
+    st.subheader("Création des métadonnées")
+    st.caption("Extraction des métadonnées → `synthesis/metadata/`, puis rafraîchissement "
+               "des chunks pour les agents. L'extraction LLM appelle le fournisseur de "
+               "texte configuré dans « Paires QA » avec le modèle de métadonnées ci-dessous ; "
+               "sans extraction LLM, les observations restent en attente.")
+    st.text_input("Modèle de métadonnées (METADATA_MODEL)", key="prep_meta_model")
+    st.checkbox("Extraction LLM (appels fournisseur)", key="prep_live_metadata")
+    st.number_input("Appels modèle maximum", key="prep_max_calls",
+                    value=state["prep_max_calls"], min_value=1, step=1)
+    with st.expander("Paramètres d'extraction de métadonnées"):
+        _settings_panel("metadata_extraction", "me", "Extraction de métadonnées")
+    if st.button("Extraire les métadonnées et rafraîchir les chunks", key="btn::prep-metadata",
+                 type="primary"):
+        files = services._materialize_uploads(state.get("prep_uploads"))
+        st.session_state["result:prep_metadata"] = services._run_synthesis_metadata(
+            files, _text("prep_folder"), False, _flag("prep_live_metadata"),
+            state["prep_max_calls"], _text("stage_root", STAGE_OUTPUT_DEFAULT),
+            _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+            _text("gen_base_url"), _text("prep_meta_model"),
+            chunker, state.get("prep_embedding", ""), state["prep_chunk_legal"],
+            state.get("prep_neural_model", ""), _text("prep_neural_device"),
+            state.get("prep_neural_min_chars", 0),
+            *_settings_values("metadata_chunking", "mc"),
+            *_settings_values("metadata_extraction", "me"),
+            *_settings_values("generation", "gen"))
+    _render_metadata_result("prep_metadata")
+
+    # --- Rubrique 3 : génération des paires QA ---
+    st.subheader("Génération des paires QA")
+    st.caption("Agents questions-réponses sur les chunks → `synthesis/`. Chaque unité "
+               "sélectionnée déclenche un appel au fournisseur de texte (coût possible).")
+    _generation_panel()
+    st.selectbox("Chunks fournis aux agents",
+                 options=[*ARTIFACT_FILES.keys(), "Chemin personnalisé / import"],
+                 key="prep_artifact")
+    st.caption("Chemin des chunks : " + _SUGGESTED_HINT)
+    st.file_uploader("…ou importez un JSONL de chunks", type=["jsonl"], key="prep_qa_uploads")
+    st.number_input("Échantillon maximum (0 = tous)", key="prep_max_samples",
+                    value=state["prep_max_samples"], min_value=0, step=1)
+    _settings_panel("agents", "ag", "Paramètres questions/réponses")
+
+    col_q, col_a = st.columns(2)
+    with col_q:
+        if st.button("Générer les questions", key="btn::prep-questions", type="primary"):
+            files = services._materialize_uploads(state.get("prep_qa_uploads"))
+            st.session_state["result:prep_questions"] = services._run_synthesis_agents(
+                files, _text("prep_path"), state["prep_max_samples"], False,
+                _text("stage_root", STAGE_OUTPUT_DEFAULT),
+                _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+                _text("gen_base_url"), _text("gen_model"), True,
+                *_settings_values("agents", "ag"), *_settings_values("generation", "gen"))
+    with col_a:
+        if st.button("Générer les réponses", key="btn::prep-answers", type="primary"):
+            files = services._materialize_uploads(state.get("prep_qa_uploads"))
+            st.session_state["result:prep_answers"] = services._run_synthesis_agents(
+                files, _text("prep_path"), state["prep_max_samples"], False,
+                _text("stage_root", STAGE_OUTPUT_DEFAULT),
+                _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+                _text("gen_base_url"), _text("gen_model"), False,
+                *_settings_values("agents", "ag"), *_settings_values("generation", "gen"))
+    _render_stage_result("prep_questions")
+    _render_stage_result("prep_answers")
+
+    # --- Découverte de thèmes (optionnelle) ---
+    with st.expander("Découverte de thèmes (optionnelle)"):
+        st.caption("Regroupe les questions par thème émergent avant la gouvernance ; "
+                   "appels modèle possibles.")
+        st.text_input("Chemin des overrides manuels", key="prep_overrides")
+        st.number_input("Appels thèmes maximum", key="prep_topic_max_calls",
+                        value=state["prep_topic_max_calls"], min_value=0, step=1)
+        _settings_panel("synthesis", "synth", "Paramètres de synthèse avancés")
+        if st.button("Découvrir les thèmes", key="btn::prep-topics"):
+            files = services._materialize_uploads(state.get("prep_qa_uploads"))
+            st.session_state["result:prep_topics"] = services._run_synthesis(
+                files, _text("prep_folder"), _text("prep_overrides"),
+                state["prep_max_samples"], False,
+                _text("stage_root", STAGE_OUTPUT_DEFAULT),
+                _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
+                _text("gen_base_url"), _text("gen_model"), "automatic", True,
+                state["prep_topic_max_calls"],
+                *_settings_values("synthesis", "synth"),
+                *_settings_values("generation", "gen"))
+            st.session_state["result:prep_topic_rows"] = services._topic_group_rows(
+                _text("stage_root", STAGE_OUTPUT_DEFAULT), "automatic")
+        _render_stage_result("prep_topics")
+        topic_rows = st.session_state.get("result:prep_topic_rows")
+        if topic_rows:
+            st.dataframe(_table(topic_rows, ["Thème", "Documents", "Fichiers"]))
 
 
 # ---------------------------------------------------------------------------

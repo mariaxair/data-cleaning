@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from config import PipelineConfig
-from ..artifacts import fingerprint, read_jsonl, write_json, write_jsonl
+from ..artifacts import chunk_file_name, fingerprint, read_jsonl, write_json, write_jsonl
 from ..governance.language import assess_language
 from ..models import METADATA_SCHEMA_VERSION, MetadataDocument, MetadataObservation
 from ..ocr.base import redact_secrets
@@ -377,6 +377,7 @@ def export_synthesis_chunks(config: PipelineConfig, sources: list[Path], *, meta
     documents = read_jsonl(metadata_dir / "documents.jsonl")
     selected = {str(path.resolve()) for path in sources}
     rows = []
+    by_source: dict[str, list[dict]] = {}
     for document in documents:
         if str(Path(document["source"]).resolve()) not in selected:
             continue
@@ -405,8 +406,17 @@ def export_synthesis_chunks(config: PipelineConfig, sources: list[Path], *, meta
                    "source_damaged": document["processing"].get("source_damaged", False),
                    "chunking": {k: document["processing"].get(k) for k in ("chunker", "degraded", "fallback_reason", "embedding_model")}}
             rows.append(row)
+            by_source.setdefault(document["source"], []).append(row)
     output = config.stage_output_dir / "synthesis" / "chunking"
     write_jsonl(output / "chunks.jsonl", rows)
-    summary = {"chunks": len(rows), "documents": len(selected), "output": str(output / "chunks.jsonl")}
+    # One file per source document, named after it, next to the merged file.
+    used: set[str] = set()
+    outputs: dict[str, str] = {}
+    for source, source_rows in by_source.items():
+        name = chunk_file_name(source, used)
+        write_jsonl(output / name, source_rows)
+        outputs[source] = str(output / name)
+    summary = {"chunks": len(rows), "documents": len(selected),
+               "output": str(output / "chunks.jsonl"), "outputs": outputs}
     write_json(output / "summary.json", summary)
     return summary

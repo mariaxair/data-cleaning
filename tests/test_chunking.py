@@ -351,6 +351,27 @@ def test_chunk_paths_writes_chunks_and_summary(tmp_path) -> None:
     assert (config.stage_output_dir / "chunking/chunking-summary.json").is_file()
 
 
+def test_chunk_paths_names_chunk_files_after_their_sources(tmp_path) -> None:
+    first = tmp_path / "loi.txt"
+    first.write_text(LAW, encoding="utf-8")
+    second = tmp_path / "arrete.txt"
+    second.write_text(ARABIC, encoding="utf-8")
+    duplicate = tmp_path / "nested" / "loi.txt"
+    duplicate.parent.mkdir()
+    duplicate.write_text(LAW + "\n\nSuite distincte pour lever le doublon.\n", encoding="utf-8")
+    config = make_config(tmp_path)
+    summary = chunk_paths([first, second, duplicate], config, semantic=False)
+    output = config.stage_output_dir / "chunking"
+    assert (output / "loi-chunks.jsonl").is_file()
+    assert (output / "arrete-chunks.jsonl").is_file()
+    # Same stem in another folder: the collision gets a numeric suffix.
+    assert (output / "loi-2-chunks.jsonl").is_file()
+    merged = read_jsonl(output / "chunks.jsonl")
+    assert len(merged) == summary["chunks"]
+    assert summary["outputs"][str(first)].endswith("loi-chunks.jsonl")
+    assert summary["outputs"][str(duplicate)].endswith("loi-2-chunks.jsonl")
+
+
 def test_chunk_paths_rejects_non_text(tmp_path) -> None:
     source = tmp_path / "loi.pdf"
     source.write_bytes(b"%PDF-1.4")

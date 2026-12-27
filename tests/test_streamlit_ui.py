@@ -223,13 +223,24 @@ def test_governance_summary_and_downloads_are_rendered() -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
-def test_questions_dry_run_from_the_ui_needs_no_key() -> None:
-    root = ROOT / "data" / "pytest-ui-dry"
+def test_questions_button_runs_live_with_no_dry_run_toggle() -> None:
+    """The dry-run toggle is gone: the button always runs the live agents."""
+    import corpus_pipeline.synthesis.runner as synth_runner
+    root = ROOT / "data" / "pytest-ui-live"
     shutil.rmtree(root, ignore_errors=True)
     (root / "synthesis" / "chunking").mkdir(parents=True)
     chunks = root / "synthesis" / "chunking" / "chunks.jsonl"
     chunks.write_text(json.dumps({"text": "substantive text " * 5, "source": "example.txt"}) + "\n",
                       encoding="utf-8")
+    captured = {}
+
+    def fake_synth(records, config, *, questions_only=False, dry_run=False,
+                   adapter=None, max_samples=None, progress=None):
+        captured.update(records=len(records), questions_only=questions_only, dry_run=dry_run)
+        return {"selected_units": len(records), "generated": len(records), "failed": 0}
+
+    original = synth_runner.synthesize_chunks
+    synth_runner.synthesize_chunks = fake_synth
     try:
         at = _app()
         at.session_state["stage_root"] = str(root)
@@ -237,11 +248,34 @@ def test_questions_dry_run_from_the_ui_needs_no_key() -> None:
         _run(at)
         _button(at, "Générer les questions").click().run()
 
-        text = _markdown(at)
-        assert "no model calls" in text
-        assert "chunks selected" in text
+        assert captured == {"records": 1, "questions_only": True, "dry_run": False}
+        assert "Generated 1 questions" in _markdown(at)
     finally:
+        synth_runner.synthesize_chunks = original
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_prepare_page_has_three_rubriques_and_no_dry_run_toggle() -> None:
+    at = _app()
+    at.session_state["nav"] = "Préparer les contenus"
+    _run(at)
+
+    # No dry-run checkbox or state key remains anywhere on the page.
+    assert not any(c.key in ("prep_dry_run", "prep_qa_dry_run") for c in at.checkbox)
+    assert "prep_dry_run" not in at.session_state
+    assert "prep_qa_dry_run" not in at.session_state
+    # Three rubriques, in pipeline order.
+    assert [s.value for s in at.subheader] == [
+        "Chunking", "Création des métadonnées", "Génération des paires QA"]
+    # Each rubrique keeps its own fields; the text provider (SYNTHESIS_MODEL)
+    # is rendered exactly once, inside Génération des paires QA.
+    widget_keys = {widget.key for widget in
+                   list(at.text_input) + list(at.checkbox) + list(at.number_input)
+                   + list(at.selectbox)}
+    assert {"prep_chunker", "prep_chunk_legal", "chunk7_semantic"} <= widget_keys
+    assert {"prep_meta_model", "prep_live_metadata", "prep_max_calls"} <= widget_keys
+    assert {"prep_artifact", "prep_max_samples"} <= widget_keys
+    assert len([t for t in at.text_input if t.key == "gen_model"]) == 1
 
 
 def test_agent_input_choice_drives_chunk_path() -> None:

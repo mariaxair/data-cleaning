@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from config import PipelineConfig
-from ..artifacts import read_jsonl, write_json, write_jsonl
+from ..artifacts import chunk_file_name, read_jsonl, write_json, write_jsonl
 from ..cache import PipelineCache
 from .chunker import Chunk, chunk_document_with_report
 from .export import export_records
@@ -90,6 +90,16 @@ def chunk_paths(paths: list[Path], config: PipelineConfig, *, embedder=None,
 
     output = config.stage_output_dir / "chunking"
     write_jsonl(output / "chunks.jsonl", records)
+    # One file per source document, named after it, next to the merged file.
+    by_source: dict[str, list[dict]] = {}
+    for record in records:
+        by_source.setdefault(str(record.get("source_file") or ""), []).append(record)
+    used: set[str] = set()
+    outputs: dict[str, str] = {}
+    for source_file, source_records in by_source.items():
+        name = chunk_file_name(source_file, used)
+        write_jsonl(output / name, source_records)
+        outputs[source_file or "unknown"] = str(output / name)
     summary = {
         "documents": len(documents),
         "chunks": len(records),
@@ -103,6 +113,7 @@ def chunk_paths(paths: list[Path], config: PipelineConfig, *, embedder=None,
         "min_tokens": config.chunk_min_tokens,
         "max_tokens": config.chunk_max_tokens,
         "files": documents,
+        "outputs": outputs,
     }
     write_json(output / "chunking-summary.json", summary)
     return summary

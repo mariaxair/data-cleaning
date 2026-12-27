@@ -1015,7 +1015,8 @@ def _run_synthesis_metadata(files, folder, dry_run, use_model, max_calls, root, 
             chunks = export_synthesis_chunks(PipelineConfig(stage_output_dir=_stage_output_path(root)), paths,
                                                metadata_root=metadata_root)
             result[0]["synthesis_chunks"] = chunks
-            return result[0], result[1] + f" {chunks['chunks']} chunks ready for the agents.", result[2], result[3], [*result[4], chunks["output"]]
+            outputs = [*result[4], chunks["output"], *chunks.get("outputs", {}).values()]
+            return result[0], result[1] + f" {chunks['chunks']} chunks ready for the agents.", result[2], result[3], outputs
         except STAGE_ERRORS:
             return result[0], result[1] + " Chunk export failed; rerun before generating questions.", result[2], result[3], result[4]
     return result
@@ -1056,7 +1057,8 @@ def _run_chunk(files, folder, stage_output, provider, key, base_url, synthesis_m
                        f"{pass_summary['cached']} cached, {pass_summary['failed']} failed.")
         return result, status, _stage_files(
             output, ("chunks.jsonl", "chunks.export.jsonl", "judge.jsonl",
-                     "judge-summary.json", "chunking-summary.json"))
+                     "judge-summary.json", "chunking-summary.json",
+                     *sorted(path.name for path in output.glob("*-chunks.jsonl"))))
     except STAGE_ERRORS as exc:
         return None, f"Chunking failed: {exc}", []
 

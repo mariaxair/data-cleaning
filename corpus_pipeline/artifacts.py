@@ -38,6 +38,22 @@ def read_jsonl(path: Path) -> list[dict]:
     return records
 
 
+def chunk_file_name(source: str, used: set[str]) -> str:
+    """Per-source chunk filename ``<stem>-chunks.jsonl``, collision-suffixed.
+
+    Every chunk file is named after the document it contains; two sources
+    sharing a stem (same name in different folders) get -2, -3, ... suffixes.
+    """
+    stem = Path(source).stem.strip() if source else ""
+    name = f"{stem or 'unknown'}-chunks.jsonl"
+    index = 2
+    while name in used:
+        name = f"{stem or 'unknown'}-{index}-chunks.jsonl"
+        index += 1
+    used.add(name)
+    return name
+
+
 def export_corpus(records: list[dict], output: Path) -> dict:
     """Export accepted QA only, keeping training data separate from its provenance."""
     accepted, provenance, seen = [], [], set()

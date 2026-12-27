@@ -638,6 +638,31 @@ def test_metadata_gui_exports_exact_chunks_under_synthesis(tmp_path):
     assert not (root / "metadata").exists()
 
 
+def test_metadata_export_names_chunk_files_after_their_sources(tmp_path):
+    from services import _run_synthesis_metadata
+    from corpus_pipeline.artifacts import read_jsonl
+    law = tmp_path / "loi-finances.txt"
+    law.write_text("Article 1 La loi fixe les règles financières.\n"
+                   "Article 2 Le contrôle porte sur les dépenses publiques.\n", encoding="utf-8")
+    arrete = tmp_path / "arrete.txt"
+    arrete.write_text("Article 1 L'arrête fixe les règles d'organisation.\n"
+                      "Article 2 La commission délibère et rend son avis.\n", encoding="utf-8")
+    root = tmp_path / "data"
+    result = _run_synthesis_metadata([str(law), str(arrete)], "", False, False, 5, str(root),
+                                     "openai_compatible", "", "", "", False, "")
+    assert result[0] is not None, result[1]
+    chunking = root / "synthesis" / "chunking"
+    loi_rows = read_jsonl(chunking / "loi-finances-chunks.jsonl")
+    arrete_rows = read_jsonl(chunking / "arrete-chunks.jsonl")
+    merged = read_jsonl(chunking / "chunks.jsonl")
+    assert {row["uuid"] for row in merged} == (
+        {row["uuid"] for row in loi_rows} | {row["uuid"] for row in arrete_rows})
+    assert len(merged) == len(loi_rows) + len(arrete_rows)
+    # Per-source files are offered as download artifacts next to the merged file.
+    assert str(chunking / "loi-finances-chunks.jsonl") in result[4]
+    assert str(chunking / "arrete-chunks.jsonl") in result[4]
+
+
 def test_corpus_gui_excludes_manual_and_rejected_records(tmp_path):
     from services import _run_corpus
     from corpus_pipeline.artifacts import write_jsonl, read_jsonl
