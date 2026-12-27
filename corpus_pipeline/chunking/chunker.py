@@ -22,6 +22,7 @@ final text is a downstream concern (see export.py and ChunkingReport.embedder).
 import hashlib
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..synthesis.passages import PAGE_PATTERN
 from ..synthesis.segmentation import ARTICLE_PATTERN
@@ -149,7 +150,8 @@ def extract_title(text: str, source_name: str) -> str:
             return stripped
         if re.match(r"(?i)^(loi|décret|decret|ordonnance|arr[eê]t[ée]|circulaire)\b", stripped):
             return stripped
-    return re.sub(r"\.(txt|md)$", "", source_name, flags=re.I) or source_name
+    stem = re.sub(r"\.(txt|md)$", "", Path(source_name).name, flags=re.I)
+    return stem or Path(source_name).name or source_name
 
 
 def extract_date(text: str) -> str:
