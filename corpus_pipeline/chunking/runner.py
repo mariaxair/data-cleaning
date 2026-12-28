@@ -18,7 +18,8 @@ from typing import Callable
 from config import PipelineConfig
 from ..artifacts import chunk_file_name, read_jsonl, write_json, write_jsonl
 from ..cache import PipelineCache
-from .chunker import Chunk, chunk_document_with_report
+from .chunker import Chunk, build_header, chunk_document_with_report
+from .sentences import estimate_tokens
 from .export import export_records
 from .service import build_semantic_chunker
 
@@ -158,3 +159,78 @@ def export_chunk_files(paths: list[Path], config, *,
     target = output_path or (paths[0].parent / "chunks.export.jsonl")
     write_jsonl(target, payloads)
     return {"records": len(payloads), "output": str(target)}
+
+
+def _enriched_record(record: dict, index: int) -> dict:
+    """One created chunk in stage-7 record shape: a provenance-derived context
+    header plus the source_file/document_id/language aliases the export and the
+    judge read. Original fields (metadata, provenance, uuid) are kept."""
+    provenance = record.get("provenance") or {}
+    pages = list(provenance.get("pages") or [])
+    source_file = str(provenance.get("cleaned_source_file") or record.get("source") or "")
+    title = str(record.get("title") or Path(source_file).stem)
+    language = str(record.get("language") or record.get("lang") or "unknown")
+    header = str(record.get("header") or "") or build_header(
+        title, "", pages[0] if pages else None, pages[-1] if pages else None, language, "")
+    return {**record,
+            "document_id": record.get("document_id") or record.get("uuid", ""),
+            "source_file": source_file,
+            "chunk_index": int(record.get("chunk_index", index)),
+            "header": header, "title": title, "language": language,
+            "section_path": str(record.get("section_path") or ""),
+            "date": str(record.get("date") or ""),
+            "tokens": int(record.get("tokens") or estimate_tokens(str(record.get("text", "")))),
+            "offset_start": provenance.get("char_start", record.get("offset_start")),
+            "offset_end": provenance.get("char_end", record.get("offset_end")),
+            "source_sha256": provenance.get("cleaned_sha256") or record.get("source_sha256", ""),
+            "pages": pages,
+            "page_start": pages[0] if pages else None,
+            "page_end": pages[-1] if pages else None,
+            "boundary": record.get("boundary", ""),
+            "degraded": bool(record.get("degraded", False))}
+
+
+def enrich_chunk_files(source: Path, config: PipelineConfig, *, contextualize: bool = False,
+                       adapter=None, progress: Callable[[str], None] | None = None) -> dict:
+    """Stage-7 follow-up on the chunks the creation step produced: context headers,
+    optional contextualization, Qdrant export. Reads one JSONL; never re-splits."""
+    records = read_jsonl(source)
+    if not records:
+        raise ValueError("No chunk records found; create the chunks first.")
+    enriched = [_enriched_record(record, index) for index, record in enumerate(records)]
+
+    pass_summary = None
+    if contextualize:
+        from .contextualize import contextualize_chunks
+        if adapter is None:
+            from ..synthesis.client import CompatibleGenerationAdapter
+            adapter = CompatibleGenerationAdapter(config)
+        cache = PipelineCache(config.cache_db)
+        chunks = _chunks_from_records(enriched)
+        pass_summary = contextualize_chunks(chunks, config, adapter, cache, progress=progress)
+        for record, chunk in zip(enriched, chunks):
+            record["contextual_text"] = chunk.contextual_text
+            record["scope_note"] = chunk.scope_note
+
+    output = config.stage_output_dir / "chunking"
+    write_jsonl(output / "chunks.jsonl", enriched)
+    # One file per source document, named after it, next to the merged file.
+    by_source: dict[str, list[dict]] = {}
+    for record in enriched:
+        by_source.setdefault(str(record.get("source_file") or ""), []).append(record)
+    used: set[str] = set()
+    outputs: dict[str, str] = {}
+    for source_file, source_records in by_source.items():
+        name = chunk_file_name(source_file, used)
+        write_jsonl(output / name, source_records)
+        outputs[source_file or "unknown"] = str(output / name)
+
+    from .export import export_records
+    write_jsonl(output / "chunks.export.jsonl", export_records(enriched))
+
+    summary = {"chunks": len(enriched), "documents": len(by_source),
+               "headers": sum(1 for record in enriched if record.get("header")),
+               "contextualized_records": sum(1 for record in enriched if record.get("contextual_text")),
+               "contextualization": pass_summary, "source": str(source), "outputs": outputs}
+    write_json(output / "chunking-summary.json", summary)
+    return summary

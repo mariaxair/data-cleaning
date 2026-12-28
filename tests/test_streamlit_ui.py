@@ -381,15 +381,40 @@ def test_prep_defaults_match_pipeline_config() -> None:
     assert at.session_state["prep_chunk_legal"] == _DEFAULTS.metadata_chunk_legal_documents
 
 
-def test_prepare_page_offers_stage7_chunking_with_config_defaults() -> None:
+def test_prepare_page_offers_chunk_followup_and_judge_actions() -> None:
     from services import _DEFAULTS
     at = _app()
     at.session_state["nav"] = "Préparer les contenus"
     _run(at)
 
+    # One creation button; the follow-up and the judge are separate actions.
     labels = {b.label for b in at.button}
-    assert "Découper, contextualiser et exporter (stage 7)" in labels
+    assert "Créer / rafraîchir les chunks" in labels
+    assert "Enrichir et exporter les chunks" in labels
+    assert "Juger les chunks" in labels
     assert at.session_state["chunk7_contextualize"] == bool(_DEFAULTS.chunk_contextualize)
+
+
+def test_chunk_followup_button_forwards_the_contextualize_flag() -> None:
+    import services
+    captured = {}
+
+    def fake(stage_output, provider, key, base_url, model, contextualize):
+        captured.update(stage_output=stage_output, contextualize=contextualize)
+        return ({"chunks": 2}, "2 chunks enriched", [])
+
+    original = services._run_chunk_followup
+    services._run_chunk_followup = fake
+    try:
+        at = _app()
+        at.session_state["nav"] = "Préparer les contenus"
+        at.session_state["chunk7_contextualize"] = True
+        _run(at)
+        _button(at, "Enrichir et exporter les chunks").click().run()
+        assert captured == {"stage_output": "data", "contextualize": True}
+        assert "2 chunks enriched" in _markdown(at)
+    finally:
+        services._run_chunk_followup = original
 
 
 def test_ocr_page_streams_a_run_with_a_fake_provider(monkeypatch) -> None:

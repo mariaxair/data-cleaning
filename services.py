@@ -991,7 +991,7 @@ def _run_synthesis_agents(files, path, max_samples, dry_run, root, provider, key
 
 
 def _run_synthesis_metadata(files, folder, dry_run, use_model, max_calls, root, provider, key,
-                            base_url, model, semantic, embedding, chunk_legal=False, *settings):
+                            base_url, model, semantic, embedding, *, chunk_legal=False, settings=()):
     """Keep metadata and the chunks consumed by the agents inside Synthesis."""
     metadata_root = _stage_output_path(root) / "synthesis"
     result = _run_metadata(files, folder, dry_run, use_model, max_calls, str(metadata_root), provider,
@@ -1024,40 +1024,39 @@ def _run_corpus(files, input_path, root):
         return None, "Corpus export failed; check the accepted review files and output folder.", []
 
 
-def _run_chunk(files, folder, stage_output, provider, key, base_url, synthesis_model,
-               semantic, contextualize):
-    """Chunking tab: structure+semantic chunking of cleaned TXT/MD."""
+def _run_chunk_followup(stage_output, provider, key, base_url, model, contextualize):
+    """Stage-7 follow-up on created chunks: context headers, optional
+    contextualization and Qdrant export — never re-splits."""
     try:
-        uploads = _collect_paths(files, "", {".txt", ".md"})
-        paths = uploads or _collect_paths(None, folder, {".txt", ".md"})
-        if not paths:
-            return None, "Upload cleaned TXT/MD files or use the folder.", []
-        config = _runtime_config(provider, key, base_url, synthesis_model,
-                                 synthesis_model=synthesis_model, stage_output=stage_output)
-        from corpus_pipeline.chunking.runner import chunk_paths
-        result = chunk_paths(paths, config, semantic=bool(semantic),
-                             contextualize=bool(contextualize))
-        output = _stage_output_path(stage_output) / "chunking"
-        status = (f"{result['documents']} documents -> {result['chunks']} chunks "
-                  f"({result['tokens']} tokens); embedder: {result['embedder']}.")
+        root = _stage_output_path(stage_output)
+        source = root / "synthesis" / "chunking" / "chunks.jsonl"
+        if not source.is_file():
+            return None, ("No chunks to enrich — run \"Créer / rafraîchir les chunks\" first "
+                          f"(`{source}` is missing)."), []
+        config = _runtime_config(provider, key, base_url, model, synthesis_model=model,
+                                 stage_output=stage_output)
+        from corpus_pipeline.chunking.runner import enrich_chunk_files
+        result = enrich_chunk_files(source, config, contextualize=bool(contextualize))
+        status = (f"{result['chunks']} chunks enriched across {result['documents']} documents; "
+                  f"headers on {result['headers']}; Qdrant export: {result['chunks']} payloads.")
         pass_summary = result.get("contextualization")
         if pass_summary:
             status += (f" Contextualized: {pass_summary['contextualized']} new, "
                        f"{pass_summary['cached']} cached, {pass_summary['failed']} failed.")
+        output = root / "chunking"
         return result, status, _stage_files(
-            output, ("chunks.jsonl", "chunks.export.jsonl", "judge.jsonl",
-                     "judge-summary.json", "chunking-summary.json",
+            output, ("chunks.jsonl", "chunks.export.jsonl", "chunking-summary.json",
                      *sorted(path.name for path in output.glob("*-chunks.jsonl"))))
     except STAGE_ERRORS as exc:
-        return None, f"Chunking failed: {exc}", []
+        return None, f"Chunk follow-up failed: {exc}", []
 
 
 def _run_synthesis_chunking(files, folder, dry_run, max_calls, root, provider, key,
-                            base_url, model, semantic, embedding, chunk_legal=False, *settings):
+                            base_url, model, semantic, embedding, *, chunk_legal=False, settings=()):
     """Share the metadata preparer, with all metadata API calls explicitly disabled."""
     return _run_synthesis_metadata(files, folder, dry_run, False, max_calls, root, provider, key,
                                    base_url, model, semantic, embedding,
-                                   chunk_legal=chunk_legal, *settings)
+                                   chunk_legal=chunk_legal, settings=settings)
 
 
 UPLOAD_DIR = Path(tempfile.gettempdir()) / "corpus-ui-uploads"

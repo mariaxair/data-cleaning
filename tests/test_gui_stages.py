@@ -721,10 +721,23 @@ def test_chunking_gui_never_enables_metadata_network_calls(tmp_path, monkeypatch
     captured = {}
     def fake(*args, **kwargs):
         captured["use_model"] = args[3]
+        captured["chunk_legal"] = kwargs.get("chunk_legal")
         return ({}, "done", [], [], [])
     monkeypatch.setattr("services._run_synthesis_metadata", fake)
-    _run_synthesis_chunking(None, "", False, 10, str(tmp_path), "openai_compatible", "", "", "", False, "")
+    _run_synthesis_chunking(None, "", False, 10, str(tmp_path), "openai_compatible", "", "", "", False, "",
+                            chunk_legal=True)
     assert captured["use_model"] is False
+    assert captured["chunk_legal"] is True
+
+
+def test_chunk_legal_is_keyword_only_end_to_end():
+    """A stray positional can never leak into the settings tuple again: the
+    interface passes chunk_legal by keyword, and both signatures refuse one."""
+    import inspect
+    from services import _run_synthesis_chunking, _run_synthesis_metadata
+    for callback in (_run_synthesis_metadata, _run_synthesis_chunking):
+        parameter = inspect.signature(callback).parameters["chunk_legal"]
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
 
 
 def test_default_processor_output_remains_legacy_cleaned_text(tmp_path):
@@ -781,6 +794,93 @@ def test_chunk_repair_gui_withholds_provider_errors(tmp_path, monkeypatch):
         "chunks", str(source), str(tmp_path), "openai_compatible", "opaque-private-key", "", "judge", 0, True)
     assert "opaque-private-key" not in status and outputs == []
 
+
+
+def _created_chunks(root: Path) -> Path:
+    """Two synthesis-style chunk records, as the creation button writes them."""
+    from corpus_pipeline.artifacts import write_jsonl
+    source = root / "synthesis" / "chunking" / "chunks.jsonl"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    write_jsonl(source, [
+        {"text": "First chunk text.", "lang": "fr", "source": "loi.txt", "uuid": "u1",
+         "provenance": {"cleaned_source_file": str(root / "cleaning" / "loi.txt"),
+                        "cleaned_sha256": "sha-loi", "char_start": 0, "char_end": 17,
+                        "pages": [1, 2]},
+         "metadata": [{"field_id": "date"}]},
+        {"text": "Second chunk text.", "lang": "fr", "source": "loi.txt", "uuid": "u2",
+         "provenance": {"cleaned_source_file": str(root / "cleaning" / "loi.txt"),
+                        "char_start": 17, "char_end": 36, "pages": [2]}},
+    ])
+    return source
+
+
+def test_chunk_followup_enriches_created_chunks_without_resplitting(tmp_path):
+    from services import _run_chunk_followup
+    from corpus_pipeline.artifacts import read_jsonl
+    root = tmp_path / "data"
+    _created_chunks(root)
+    raw_before = (root / "synthesis" / "chunking" / "chunks.jsonl").read_bytes()
+
+    result, status, artifacts = _run_chunk_followup(
+        str(root), "openai_compatible", "", "", "text-model", False)
+
+    assert result is not None, status
+    enriched = read_jsonl(root / "chunking" / "chunks.jsonl")
+    assert len(enriched) == 2
+    # Headers come from provenance; the cleaned source is never re-read.
+    assert enriched[0]["header"].startswith("[Doc] loi")
+    assert "[Pages] 1–2" in enriched[0]["header"]
+    assert enriched[0]["source_file"].endswith("loi.txt")
+    assert enriched[0]["document_id"] == "u1"
+    assert enriched[0]["metadata"] == [{"field_id": "date"}]
+    assert enriched[0]["offset_start"] == 0 and enriched[0]["page_end"] == 2
+    assert enriched[0]["tokens"] > 0
+    # The creation output is untouched; the Qdrant export rides along.
+    assert (root / "synthesis" / "chunking" / "chunks.jsonl").read_bytes() == raw_before
+    payloads = read_jsonl(root / "chunking" / "chunks.export.jsonl")
+    assert len(payloads) == 2 and payloads[0]["text"] == "First chunk text."
+    assert str(root / "chunking" / "chunks.export.jsonl") in artifacts
+    assert "2 chunks enriched" in status and "Qdrant export: 2 payloads" in status
+
+
+def test_chunk_followup_contextualizes_without_losing_provenance(tmp_path, monkeypatch):
+    from services import _run_chunk_followup
+    from corpus_pipeline.artifacts import read_jsonl
+    root = tmp_path / "data"
+    _created_chunks(root)
+
+    class FakeAdapter:
+        def generate(self, kind, prompt):
+            assert kind == "contextualize" and "[Doc] loi" in prompt
+            return {"contextual_text": "Rewritten with context.", "scope_note": "scope"}
+
+    class FakeCache:
+        def get_text(self, key):
+            return None
+
+        def put_text(self, key, value):
+            pass
+
+    monkeypatch.setattr("corpus_pipeline.synthesis.client.CompatibleGenerationAdapter",
+                        lambda config: FakeAdapter())
+    monkeypatch.setattr("corpus_pipeline.chunking.runner.PipelineCache", lambda path: FakeCache())
+    result, status, _artifacts = _run_chunk_followup(
+        str(root), "openai_compatible", "", "", "text-model", True)
+
+    enriched = read_jsonl(root / "chunking" / "chunks.jsonl")
+    assert enriched[0]["contextual_text"] == "Rewritten with context."
+    assert enriched[0]["scope_note"] == "scope"
+    assert enriched[0]["provenance"]["pages"] == [1, 2]
+    assert result["contextualization"]["contextualized"] == 2
+    assert "Contextualized: 2 new" in status
+
+
+def test_chunk_followup_without_created_chunks_reports_and_stops(tmp_path):
+    from services import _run_chunk_followup
+    result, status, artifacts = _run_chunk_followup(
+        str(tmp_path / "data"), "openai_compatible", "", "", "text-model", False)
+    assert result is None and artifacts == []
+    assert "Créer / rafraîchir les chunks" in status
 
 
 def test_chunk_judge_mode_dropdown_matches_config_default():

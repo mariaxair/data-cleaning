@@ -597,10 +597,11 @@ def _page_prepare() -> None:
 
     chunker = state["prep_chunker"]
 
-    # --- Rubrique 1 : chunking (chunks pour les agents + stage 7) ---
+    # --- Rubrique 1 : chunking (un seul bouton de création ; poursuite et juge réutilisent) ---
     st.subheader("Chunking")
-    st.markdown("**Chunks pour les agents de questions-réponses** — découpage local, sans "
-                "appel modèle.")
+    st.markdown("**Création des chunks** — le seul bouton qui découpe : local, sans appel "
+                "modèle. La poursuite (en-têtes, contextualisation, export Qdrant) et le juge "
+                "réutilisent ces chunks sans les redécouper.")
     st.file_uploader("Fichiers à préparer (TXT/MD)", type=["txt", "md"], key="prep_uploads",
                      accept_multiple_files=True)
     st.caption("Dossier par défaut : sortie nettoyage. " + _SUGGESTED_HINT)
@@ -629,26 +630,24 @@ def _page_prepare() -> None:
             _text("stage_root", STAGE_OUTPUT_DEFAULT),
             _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
             _text("gen_base_url"), _text("gen_model"),
-            chunker, state.get("prep_embedding", ""), state["prep_chunk_legal"],
-            *_settings_values("metadata_chunking", "mc"),
-            *_settings_values("metadata_extraction", "me"),
-            *_settings_values("generation", "gen"))
+            chunker, state.get("prep_embedding", ""),
+            chunk_legal=state["prep_chunk_legal"],
+            settings=[*_settings_values("metadata_chunking", "mc"),
+                      *_settings_values("metadata_extraction", "me"),
+                      *_settings_values("generation", "gen")])
     _render_metadata_result("prep_chunks")
 
-    st.markdown("**Poursuite stage 7 — en-têtes, contextualisation, juge et export Qdrant** — "
-                "mêmes fichiers et même stratégie de découpage ; écrit `chunking/`.")
-    st.caption("Le plan de découpage est identique (même service canonique) ; la poursuite "
-               "ajoute en-têtes de contexte, provenance exacte, contextualisation "
-               "(fournisseur de texte) et export Qdrant.")
+    st.markdown("**Poursuite — en-têtes, contextualisation et export Qdrant** — réutilise "
+                "les chunks créés ci-dessus sans les redécouper ; écrit `chunking/`.")
+    st.caption("En-têtes de contexte déduits de la provenance ; contextualisation optionnelle "
+               "(fournisseur de texte) ; export Qdrant `chunks.export.jsonl`. Le juge est une "
+               "action séparée, plus bas.")
     st.checkbox("Contextualiser les chunks (fournisseur de texte)", key="chunk7_contextualize")
-    if st.button("Découper, contextualiser et exporter (stage 7)", key="btn::prep-chunk7",
-                 type="primary"):
-        files = services._materialize_uploads(state.get("prep_uploads"))
-        st.session_state["result:prep_chunk7"] = services._run_chunk(
-            files, _text("prep_folder"), _text("stage_root", STAGE_OUTPUT_DEFAULT),
+    if st.button("Enrichir et exporter les chunks", key="btn::prep-chunk7", type="primary"):
+        st.session_state["result:prep_chunk7"] = services._run_chunk_followup(
+            _text("stage_root", STAGE_OUTPUT_DEFAULT),
             _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
-            _text("gen_base_url"), _text("gen_model"),
-            chunker == "semantic", _flag("chunk7_contextualize"))
+            _text("gen_base_url"), _text("gen_model"), _flag("chunk7_contextualize"))
     _render_stage_result("prep_chunk7")
 
     st.markdown("**Juge LLM des chunks** — note la qualité des chunks (structure et "
@@ -696,10 +695,11 @@ def _page_prepare() -> None:
             state["prep_max_calls"], _text("stage_root", STAGE_OUTPUT_DEFAULT),
             _text("gen_provider", GENERATION_DEFAULT), _text("gen_api_key"),
             _text("gen_base_url"), _text("prep_meta_model"),
-            chunker, state.get("prep_embedding", ""), state["prep_chunk_legal"],
-            *_settings_values("metadata_chunking", "mc"),
-            *_settings_values("metadata_extraction", "me"),
-            *_settings_values("generation", "gen"))
+            chunker, state.get("prep_embedding", ""),
+            chunk_legal=state["prep_chunk_legal"],
+            settings=[*_settings_values("metadata_chunking", "mc"),
+                      *_settings_values("metadata_extraction", "me"),
+                      *_settings_values("generation", "gen")])
     _render_metadata_result("prep_metadata")
 
     # --- Rubrique 3 : génération des paires QA ---
